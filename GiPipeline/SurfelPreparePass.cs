@@ -1,76 +1,66 @@
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
-public unsafe class SurfelPreparePass : IDisposable
+public sealed unsafe class SurfelPreparePass : IDisposable
 {
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
     private readonly GpuBuffer<int> _spawnCounterAtomic;
     private readonly GpuBuffer<int> _retiredCounterAtomic;
 
-    private ComputePipeline* _initPipeline;
-    private ComputePipeline* _resetPipeline;
+    private readonly IntPtr _initPipeline;
+    private readonly IntPtr _resetPipeline;
     private bool _isInitialized;
     private int _currentCapacity;
 
-    public SurfelPreparePass(WebGpuContext ctx, ShaderManager shaders)
-    {
-        _ctx = ctx;
-        _shaders = shaders;
-        _spawnCounterAtomic = new GpuBuffer<int>(ctx, new[] { 0 }, BufferUsage.Storage, "SpawnCounterAtomic");
-        _retiredCounterAtomic = new GpuBuffer<int>(ctx, new[] { 0 }, BufferUsage.Storage, "RetiredCounterAtomic");
+    public GpuBuffer<int> SpawnCounterAtomic => _spawnCounterAtomic;
+    public GpuBuffer<int> RetiredCounterAtomic => _retiredCounterAtomic;
 
-        _initPipeline = _shaders.GetOrCreateComputePipeline("surfel_prepare.wgsl", "init_pool");
-        _resetPipeline = _shaders.GetOrCreateComputePipeline("surfel_prepare.wgsl", "reset_counters");
+    public SurfelPreparePass(SdlGpuContext ctx, ShaderManager shaders)
+    {
+        var rwUsage = GPUBufferUsageFlags.ComputeStorageRead | GPUBufferUsageFlags.ComputeStorageWrite;
+        _spawnCounterAtomic = new GpuBuffer<int>(ctx, new[] { 0 }, rwUsage, "SpawnCounterAtomic");
+        _retiredCounterAtomic = new GpuBuffer<int>(ctx, new[] { 0 }, rwUsage, "RetiredCounterAtomic");
+
+        _initPipeline = shaders.GetOrCreateComputePipeline("surfel_prepare_init.comp");
+        _resetPipeline = shaders.GetOrCreateComputePipeline("surfel_prepare_reset.comp");
     }
 
-    public void Run(CommandEncoder* encoder, SurfelPool pool, bool forceClear = false)
+    public void Run(IntPtr command, SurfelPool pool, bool forceClear = false)
     {
         int capacity = pool.Capacity;
 
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[6]
-        {
-            pool.SurfelBuffer.AsBindGroupEntry(0),
-            pool.PoolBuffer.AsBindGroupEntry(1),
-            pool.PoolAllocAtomicBuffer.AsBindGroupEntry(2),
-            pool.PoolMaxAtomicBuffer.AsBindGroupEntry(3),
-            _spawnCounterAtomic.AsBindGroupEntry(4),
-            _retiredCounterAtomic.AsBindGroupEntry(5)
-        };
-
-        var passDesc = new ComputePassDescriptor();
-        ComputePassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginComputePass(encoder, &passDesc);
-
         if (!_isInitialized || _currentCapacity != capacity || forceClear)
         {
-            BindGroup* bgInit = _shaders.CreateBindGroup(_initPipeline, 0, entries, "PrepareInitBG");
-            _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, _initPipeline);
-            _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bgInit, 0, null);
-            uint groups = (uint)((capacity + 63) / 64);
-            _ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
-            _ctx.Wgpu.BindGroupRelease(bgInit);
+            GPUStorageBufferReadWriteBinding[] rw =
+            [
+                pool.SurfelBuffer.AsReadWriteBinding(),
+                pool.PoolBuffer.AsReadWriteBinding(),
+                pool.PoolAllocAtomicBuffer.AsReadWriteBinding(),
+                pool.PoolMaxAtomicBuffer.AsReadWriteBinding(),
+                _spawnCounterAtomic.AsReadWriteBinding(),
+                _retiredCounterAtomic.AsReadWriteBinding()
+            ];
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rw, (uint)rw.Length));
+            BindGPUComputePipeline(pass, _initPipeline);
+            DispatchGPUCompute(pass, (uint)((capacity + 63) / 64), 1, 1);
+            EndGPUComputePass(pass);
 
             _isInitialized = true;
             _currentCapacity = capacity;
         }
         else
         {
-            Span<BindGroupEntry> resetEntries = stackalloc BindGroupEntry[2]
-            {
-                _spawnCounterAtomic.AsBindGroupEntry(4),
-                _retiredCounterAtomic.AsBindGroupEntry(5)
-            };
-            BindGroup* bgReset = _shaders.CreateBindGroup(_resetPipeline, 0, resetEntries, "PrepareResetBG");
-            _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, _resetPipeline);
-            _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bgReset, 0, null);
-            _ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
-            _ctx.Wgpu.BindGroupRelease(bgReset);
+            GPUStorageBufferReadWriteBinding[] rw =
+            [
+                _spawnCounterAtomic.AsReadWriteBinding(),
+                _retiredCounterAtomic.AsReadWriteBinding()
+            ];
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rw, (uint)rw.Length));
+            BindGPUComputePipeline(pass, _resetPipeline);
+            DispatchGPUCompute(pass, 1, 1, 1);
+            EndGPUComputePass(pass);
         }
-
-        _ctx.Wgpu.ComputePassEncoderEnd(pass);
-        _ctx.Wgpu.ComputePassEncoderRelease(pass);
     }
 
     public void Dispose()

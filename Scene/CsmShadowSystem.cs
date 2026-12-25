@@ -1,132 +1,139 @@
 using System.Numerics;
-using Silk.NET.Core.Native;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.GiPipeline;
+using static SDL3.SDL;
 
 namespace SurfelGI.Scene;
 
-public unsafe class CsmShadowSystem : IDisposable
+public sealed unsafe class CsmShadowSystem : IDisposable
 {
     public const int CascadeCount = 4;
 
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
-    public GpuTexture ShadowMapArray { get; private set; }
-    private RenderPipeline* _shadowPipeline;
-    private readonly List<GpuBuffer<GBufferUniforms>> _uniformPool = new();
+    private readonly SdlGpuContext _ctx;
+    private readonly IntPtr _shadowPipeline;
     private readonly Dictionary<CpuMesh, (Vector3 Min, Vector3 Max)> _meshBounds = new();
-    private (float Near, float Far) CasterDepth(SceneGraph scene, Matrix4x4 lightView)
-    {
-        float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
-        foreach (var inst in scene.Meshes) {
-            if (!inst.Visible || !inst.CastShadow) continue;
-            if (!_meshBounds.TryGetValue(inst.Mesh, out var bounds)) {
-                Vector3 lo = new(float.PositiveInfinity), hi = new(float.NegativeInfinity);
-                foreach (var v in inst.Mesh.Vertices) { lo = Vector3.Min(lo, v.Position); hi = Vector3.Max(hi, v.Position); }
-                bounds = (lo, hi); _meshBounds[inst.Mesh] = bounds;
-            }
-            var transform = inst.WorldMatrix * lightView;
-            for (int i=0;i<8;i++) {
-                Vector3 corner = new((i&1)==0?bounds.Min.X:bounds.Max.X, (i&2)==0?bounds.Min.Y:bounds.Max.Y, (i&4)==0?bounds.Min.Z:bounds.Max.Z);
-                float z = Vector3.Transform(corner, transform).Z;
-                minZ = MathF.Min(minZ,z); maxZ = MathF.Max(maxZ,z);
-            }
-        }
-        return float.IsFinite(minZ) ? (-maxZ - 1f, MathF.Max(-maxZ, -minZ) + 1f) : (0.1f,150f);
-    }
 
+    public GpuTexture ShadowMapArray { get; private set; }
     public Matrix4x4[] CascadeViewProj { get; } = new Matrix4x4[CascadeCount];
     public Vector4 CascadeSplits { get; private set; }
 
-    public CsmShadowSystem(WebGpuContext ctx, ShaderManager shaders, int mapSize = 2048)
+    public CsmShadowSystem(SdlGpuContext ctx, ShaderManager shaders, int mapSize = 2048)
     {
         _ctx = ctx;
-        _shaders = shaders;
-
-        ShadowMapArray = new GpuTexture(
-            ctx,
-            mapSize,
-            mapSize,
-            TextureFormat.Depth32Float,
-            TextureUsage.RenderAttachment | TextureUsage.TextureBinding,
-            depthOrArrayLayers: CascadeCount,
-            viewDimension: TextureViewDimension.Dimension2DArray,
-            filter: FilterMode.Nearest,
-            label: "CSM_ShadowMapArray");
-
-        CreatePipeline();
+        ShadowMapArray = CreateMap(mapSize);
+        _shadowPipeline = CreatePipeline(shaders);
     }
 
-    private void CreatePipeline()
+    private GpuTexture CreateMap(int size) => new(
+        _ctx,
+        size,
+        size,
+        GPUTextureFormat.D32Float,
+        GPUTextureUsageFlags.DepthStencilTarget | GPUTextureUsageFlags.Sampler,
+        depthOrArrayLayers: CascadeCount,
+        textureType: GPUTextureType.TextureType2DArray,
+        filter: GPUFilter.Nearest,
+        addressMode: GPUSamplerAddressMode.ClampToEdge,
+        label: "CSM_ShadowMapArray");
+
+    private IntPtr CreatePipeline(ShaderManager shaders)
     {
-        ShaderModule* module = _shaders.GetOrCreateModule("gbuffer.wgsl");
-
-        VertexAttribute* attrs = stackalloc VertexAttribute[3];
-        attrs[0] = new VertexAttribute { Format = VertexFormat.Float32x3, Offset = 0, ShaderLocation = 0 };
-        attrs[1] = new VertexAttribute { Format = VertexFormat.Float32x3, Offset = 12, ShaderLocation = 1 };
-        attrs[2] = new VertexAttribute { Format = VertexFormat.Float32x2, Offset = 24, ShaderLocation = 2 };
-
-        var vbLayout = new VertexBufferLayout
-        {
-            ArrayStride = (ulong)sizeof(MeshVertex),
-            StepMode = VertexStepMode.Vertex,
-            AttributeCount = 3,
-            Attributes = attrs
-        };
-
-        var depthStencil = new DepthStencilState
-        {
-            Format = TextureFormat.Depth32Float,
-            DepthWriteEnabled = true,
-            DepthCompare = CompareFunction.LessEqual,
-            DepthBias = 2,
-            DepthBiasSlopeScale = 2.0f,
-            DepthBiasClamp = 0.0f
-        };
-
-        byte* vsEntry = (byte*)SilkMarshal.StringToPtr("vs_shadow");
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr("ShadowDepthPipeline");
+        IntPtr vs = shaders.LoadGraphicsShader("shadow.vert", GPUShaderStage.Vertex);
+        IntPtr fs = shaders.LoadGraphicsShader("shadow.frag", GPUShaderStage.Fragment);
         try
         {
-            var desc = new RenderPipelineDescriptor
+            var vb = new GPUVertexBufferDescription
             {
-                Label = labelPtr,
-                Vertex = new VertexState
-                {
-                    Module = module,
-                    EntryPoint = vsEntry,
-                    BufferCount = 1,
-                    Buffers = &vbLayout
-                },
-                Primitive = new PrimitiveState
-                {
-                    Topology = PrimitiveTopology.TriangleList,
-                    FrontFace = FrontFace.Ccw,
-                    CullMode = CullMode.None
-                },
-                DepthStencil = &depthStencil,
-                Multisample = new MultisampleState
-                {
-                    Count = 1,
-                    Mask = ~0u
-                },
-                Fragment = null
+                Slot = 0,
+                Pitch = (uint)sizeof(MeshVertex),
+                InputRate = GPUVertexInputRate.Vertex
             };
-            _shadowPipeline = _ctx.Wgpu.DeviceCreateRenderPipeline(_ctx.Device, &desc);
+            var attr = new GPUVertexAttribute
+            {
+                Location = 0,
+                BufferSlot = 0,
+                Format = GPUVertexElementFormat.Float3,
+                Offset = 0
+            };
+
+            var info = new GPUGraphicsPipelineCreateInfo
+            {
+                VertexShader = vs,
+                FragmentShader = fs,
+                VertexInputState = new GPUVertexInputState
+                {
+                    VertexBufferDescriptions = (IntPtr)(&vb),
+                    NumVertexBuffers = 1,
+                    VertexAttributes = (IntPtr)(&attr),
+                    NumVertexAttributes = 1
+                },
+                PrimitiveType = GPUPrimitiveType.TriangleList,
+                RasterizerState = new GPURasterizerState
+                {
+                    FillMode = GPUFillMode.Fill,
+                    CullMode = GPUCullMode.None,
+                    FrontFace = GPUFrontFace.CounterClockwise,
+                    EnableDepthBias = true,
+                    DepthBiasConstantFactor = 2f,
+                    DepthBiasSlopeFactor = 2f,
+                    DepthBiasClamp = 0f
+                },
+                MultisampleState = new GPUMultisampleState
+                {
+                    SampleCount = GPUSampleCount.SampleCount1
+                },
+                DepthStencilState = new GPUDepthStencilState
+                {
+                    EnableDepthTest = true,
+                    EnableDepthWrite = true,
+                    CompareOp = GPUCompareOp.LessOrEqual
+                },
+                TargetInfo = new GPUGraphicsPipelineTargetInfo
+                {
+                    NumColorTargets = 0,
+                    HasDepthStencilTarget = true,
+                    DepthStencilFormat = GPUTextureFormat.D32Float
+                }
+            };
+            return SdlGpuContext.Check(CreateGPUGraphicsPipeline(_ctx.Device, in info));
         }
         finally
         {
-            SilkMarshal.Free((nint)vsEntry);
-            SilkMarshal.Free((nint)labelPtr);
+            ReleaseGPUShader(_ctx.Device, vs);
+            ReleaseGPUShader(_ctx.Device, fs);
         }
     }
 
-    private GpuBuffer<GBufferUniforms> GetUniformBuffer(int idx)
+    private (float Near, float Far) CasterDepth(SceneGraph scene, Matrix4x4 lightView)
     {
-        while (_uniformPool.Count <= idx)
-            _uniformPool.Add(new GpuBuffer<GBufferUniforms>(_ctx, 1, BufferUsage.Uniform, $"CSM_UB_{_uniformPool.Count}"));
-        return _uniformPool[idx];
+        float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+        foreach (var inst in scene.Meshes)
+        {
+            if (!inst.Visible || !inst.CastShadow) continue;
+            if (!_meshBounds.TryGetValue(inst.Mesh, out var bounds))
+            {
+                Vector3 lo = new(float.PositiveInfinity), hi = new(float.NegativeInfinity);
+                foreach (var v in inst.Mesh.Vertices)
+                {
+                    lo = Vector3.Min(lo, v.Position);
+                    hi = Vector3.Max(hi, v.Position);
+                }
+                bounds = (lo, hi);
+                _meshBounds[inst.Mesh] = bounds;
+            }
+            var transform = inst.WorldMatrix * lightView;
+            for (int i = 0; i < 8; i++)
+            {
+                Vector3 corner = new(
+                    (i & 1) == 0 ? bounds.Min.X : bounds.Max.X,
+                    (i & 2) == 0 ? bounds.Min.Y : bounds.Max.Y,
+                    (i & 4) == 0 ? bounds.Min.Z : bounds.Max.Z);
+                float z = Vector3.Transform(corner, transform).Z;
+                minZ = MathF.Min(minZ, z);
+                maxZ = MathF.Max(maxZ, z);
+            }
+        }
+        return float.IsFinite(minZ) ? (-maxZ - 1f, MathF.Max(-maxZ, -minZ) + 1f) : (0.1f, 150f);
     }
 
     public void UpdateCascades(Camera camera, DirectionalLightData light, SceneGraph scene)
@@ -172,14 +179,14 @@ public unsafe class CsmShadowSystem : IDisposable
             float cNear = c == 0 ? splits[c] : splits[c] - (splits[c] - splits[c - 1]) * 0.1f;
             float cFar = splits[c + 1];
 
-            frustumCorners[0] = new(-tanHalfFovX * cNear,  tanHalfFovY * cNear, -cNear);
-            frustumCorners[1] = new( tanHalfFovX * cNear,  tanHalfFovY * cNear, -cNear);
-            frustumCorners[2] = new( tanHalfFovX * cNear, -tanHalfFovY * cNear, -cNear);
+            frustumCorners[0] = new(-tanHalfFovX * cNear, tanHalfFovY * cNear, -cNear);
+            frustumCorners[1] = new(tanHalfFovX * cNear, tanHalfFovY * cNear, -cNear);
+            frustumCorners[2] = new(tanHalfFovX * cNear, -tanHalfFovY * cNear, -cNear);
             frustumCorners[3] = new(-tanHalfFovX * cNear, -tanHalfFovY * cNear, -cNear);
-            frustumCorners[4] = new(-tanHalfFovX * cFar,   tanHalfFovY * cFar,  -cFar);
-            frustumCorners[5] = new( tanHalfFovX * cFar,   tanHalfFovY * cFar,  -cFar);
-            frustumCorners[6] = new( tanHalfFovX * cFar,  -tanHalfFovY * cFar,  -cFar);
-            frustumCorners[7] = new(-tanHalfFovX * cFar,  -tanHalfFovY * cFar,  -cFar);
+            frustumCorners[4] = new(-tanHalfFovX * cFar, tanHalfFovY * cFar, -cFar);
+            frustumCorners[5] = new(tanHalfFovX * cFar, tanHalfFovY * cFar, -cFar);
+            frustumCorners[6] = new(tanHalfFovX * cFar, -tanHalfFovY * cFar, -cFar);
+            frustumCorners[7] = new(-tanHalfFovX * cFar, -tanHalfFovY * cFar, -cFar);
 
             Vector3 center = Vector3.Zero;
             for (int i = 0; i < 8; i++)
@@ -200,7 +207,6 @@ public unsafe class CsmShadowSystem : IDisposable
             Matrix4x4 lightProj = Camera.CreateOrthographicOffCenterZeroToOne(
                 -radius, radius, -radius, radius, depth.Near, depth.Far);
 
-            // Snap the projection translation in light space to a shadow texel.
             Matrix4x4 vp = lightView * lightProj;
             Vector3 origin = Vector3.Transform(Vector3.Zero, vp);
             float halfMap = ShadowMapArray.Width * 0.5f;
@@ -210,82 +216,62 @@ public unsafe class CsmShadowSystem : IDisposable
         }
     }
 
-    public void Execute(CommandEncoder* encoder, SceneGraph scene, Camera camera)
+    public void Execute(IntPtr command, SceneGraph scene, Camera camera)
     {
-        int requestedSize = Math.Clamp(scene.DirLight.ShadowMapSize, 512, 4096);
-        int requestedLayers = scene.DirLight.UseCsm ? CascadeCount : 1;
-        if (ShadowMapArray.DepthOrArrayLayers != requestedLayers) {
+        int size = Math.Clamp(scene.DirLight.ShadowMapSize, 512, 4096);
+        if (ShadowMapArray.Width != size)
+        {
+            var replacement = CreateMap(size);
             ShadowMapArray.Dispose();
-            ShadowMapArray = new GpuTexture(_ctx, requestedSize, requestedSize, TextureFormat.Depth32Float,
-                TextureUsage.RenderAttachment | TextureUsage.TextureBinding, depthOrArrayLayers: requestedLayers,
-                viewDimension: TextureViewDimension.Dimension2DArray, filter: FilterMode.Nearest, label: "CSM_ShadowMapArray");
-        } else if (ShadowMapArray.Width != requestedSize) ShadowMapArray.Resize(requestedSize, requestedSize);
+            ShadowMapArray = replacement;
+        }
         UpdateCascades(camera, scene.DirLight, scene);
 
-        int activeCascades = scene.DirLight.UseCsm ? CascadeCount : 1;
-        int drawIdx = 0;
-        var tempBindGroups = new List<IntPtr>();
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[1];
-
-        for (uint c = 0; c < (uint)activeCascades; c++)
+        for (uint c = 0; c < CascadeCount; c++)
         {
-            TextureView* layerView = ShadowMapArray.CreateLayerView(c);
-            var depthAttach = new RenderPassDepthStencilAttachment
+            var depth = new GPUDepthStencilTargetInfo
             {
-                View = layerView,
-                DepthLoadOp = LoadOp.Clear,
-                DepthStoreOp = StoreOp.Store,
-                DepthClearValue = 1.0f
+                Texture = ShadowMapArray.Handle,
+                Layer = (byte)c,
+                ClearDepth = 1f,
+                LoadOp = GPULoadOp.Clear,
+                StoreOp = GPUStoreOp.Store,
+                StencilLoadOp = GPULoadOp.DontCare,
+                StencilStoreOp = GPUStoreOp.DontCare
             };
-            var passDesc = new RenderPassDescriptor
+            IntPtr pass = SdlGpuContext.Check(BeginGPURenderPass(command, IntPtr.Zero, 0, in depth));
+            BindGPUGraphicsPipeline(pass, _shadowPipeline);
+
+            if (scene.DirLight.CastShadow && (scene.DirLight.UseCsm || c == 0))
             {
-                ColorAttachmentCount = 0,
-                ColorAttachments = null,
-                DepthStencilAttachment = &depthAttach
-            };
-
-            RenderPassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginRenderPass(encoder, &passDesc);
-            _ctx.Wgpu.RenderPassEncoderSetPipeline(pass, _shadowPipeline);
-
-            foreach (var inst in scene.Meshes)
-            {
-                if (!inst.Visible || !inst.CastShadow || inst.GpuBuffers == null)
-                    continue;
-
-                var ub = GetUniformBuffer(drawIdx++);
-                var uData = new GBufferUniforms
+                foreach (var inst in scene.Meshes)
                 {
-                    ViewProj = CascadeViewProj[c],
-                    Model = inst.WorldMatrix,
-                    NormalMat = Matrix4x4.Identity,
-                    BaseColor = Vector4.One
-                };
-                ub.UploadSingle(in uData);
+                    if (!inst.Visible || !inst.CastShadow || inst.GpuBuffers == null)
+                        continue;
 
-                entries[0] = ub.AsBindGroupEntry(0);
-                BindGroup* bg = _shaders.CreateBindGroup(_shadowPipeline, 0, entries, "ShadowDrawBG");
-                tempBindGroups.Add((IntPtr)bg);
+                    var uniforms = new GBufferUniforms
+                    {
+                        ViewProj = CascadeViewProj[c],
+                        Model = inst.WorldMatrix,
+                        NormalMat = Matrix4x4.Identity,
+                        BaseColor = Vector4.One
+                    };
+                    ShaderManager.PushVertexUniform(command, in uniforms);
 
-                _ctx.Wgpu.RenderPassEncoderSetBindGroup(pass, 0, bg, 0, null);
-                _ctx.Wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, inst.GpuBuffers.VertexBuffer.Handle, 0, inst.GpuBuffers.VertexBuffer.SizeInBytes);
-                _ctx.Wgpu.RenderPassEncoderSetIndexBuffer(pass, inst.GpuBuffers.IndexBuffer.Handle, IndexFormat.Uint32, 0, inst.GpuBuffers.IndexBuffer.SizeInBytes);
-                _ctx.Wgpu.RenderPassEncoderDrawIndexed(pass, (uint)inst.GpuBuffers.IndexCount, 1, 0, 0, 0);
+                    GPUBufferBinding vb = new() { Buffer = inst.GpuBuffers.VertexBuffer.Handle };
+                    GPUBufferBinding ib = new() { Buffer = inst.GpuBuffers.IndexBuffer.Handle };
+                    BindGPUVertexBuffers(pass, 0, [vb], 1);
+                    BindGPUIndexBuffer(pass, in ib, GPUIndexElementSize.IndexElementSize32Bit);
+                    DrawGPUIndexedPrimitives(pass, (uint)inst.GpuBuffers.IndexCount, 1, 0, 0, 0);
+                }
             }
-
-            _ctx.Wgpu.RenderPassEncoderEnd(pass);
-            _ctx.Wgpu.RenderPassEncoderRelease(pass);
-            _ctx.Wgpu.TextureViewRelease(layerView);
+            EndGPURenderPass(pass);
         }
-
-        foreach (IntPtr bg in tempBindGroups)
-            _ctx.Wgpu.BindGroupRelease((BindGroup*)bg);
     }
 
     public void Dispose()
     {
-        foreach (var ub in _uniformPool) ub.Dispose();
-        _uniformPool.Clear();
-        if (_shadowPipeline != null) _ctx.Wgpu.RenderPipelineRelease(_shadowPipeline);
+        ReleaseGPUGraphicsPipeline(_ctx.Device, _shadowPipeline);
         ShadowMapArray.Dispose();
     }
 }

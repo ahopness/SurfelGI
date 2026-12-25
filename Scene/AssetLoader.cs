@@ -1,17 +1,17 @@
 using System.Globalization;
 using System.Numerics;
-using Silk.NET.WebGPU;
+using SDL3;
 using SurfelGI.Core;
 
 namespace SurfelGI.Scene;
 
-public class AssetLoader
+public class AssetLoader : IDisposable
 {
-    private readonly WebGpuContext _ctx;
+    private readonly SdlGpuContext _ctx;
     public string PublicRootDir { get; }
     private readonly Dictionary<string, (CpuTextureData Cpu, GpuTexture Gpu)> _envCache = new();
 
-    public AssetLoader(WebGpuContext ctx, string? publicRootDir = null)
+    public AssetLoader(SdlGpuContext ctx, string? publicRootDir = null)
     {
         _ctx = ctx;
         PublicRootDir = publicRootDir ?? FindPublicDirectory();
@@ -26,13 +26,14 @@ public class AssetLoader
             if (Directory.Exists(candidate)) return candidate;
             curr = Directory.GetParent(curr)?.FullName;
         }
-        return Path.Combine(AppContext.BaseDirectory, "public");
+        string baseCandidate = Path.Combine(AppContext.BaseDirectory, "public");
+        if (Directory.Exists(baseCandidate)) return baseCandidate;
+        return Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "SurfelGI", "public"));
     }
 
     public string ResolveAssetPath(string relativePath)
     {
         string normalized = relativePath.TrimStart('/', '\\');
-        // Automatically substitute uncompressed sponza.glb for Sponza-Draco.glb
         if (normalized.EndsWith("Sponza-Draco.glb", StringComparison.OrdinalIgnoreCase))
         {
             string uncompressed = Path.Combine(PublicRootDir, "models", "sponza.glb");
@@ -52,10 +53,10 @@ public class AssetLoader
             _ctx,
             width,
             height,
-            TextureFormat.Rgba8Unorm,
-            TextureUsage.TextureBinding | TextureUsage.CopyDst,
-            filter: FilterMode.Nearest,
-            addressMode: AddressMode.Repeat,
+            SDL.GPUTextureFormat.R8G8B8A8Unorm,
+            SDL.GPUTextureUsageFlags.Sampler,
+            filter: SDL.GPUFilter.Nearest,
+            addressMode: SDL.GPUSamplerAddressMode.Repeat,
             label: "BlueNoise");
 
         tex.UploadLayer<byte>(rgba, 4);
@@ -70,28 +71,21 @@ public class AssetLoader
         string fullPath = ResolveAssetPath(relativePath);
         string ext = Path.GetExtension(fullPath).ToLowerInvariant();
 
-        CpuTextureData cpuData;
-        if (ext == ".hdr")
-        {
-            cpuData = GltfAndHdrReader.LoadRadianceHdr(fullPath);
-        }
-        else
-        {
-            cpuData = ExrReader.Load(fullPath);
-        }
+        CpuTextureData cpuData = ext == ".hdr"
+            ? GltfAndHdrReader.LoadRadianceHdr(fullPath)
+            : ExrReader.Load(fullPath);
 
         uint mipCount = (uint)Math.Floor(Math.Log2(Math.Max(cpuData.Width, cpuData.Height))) + 1u;
 
-        // Use Rgba16Float so standard linear filtering Sampler works on all WebGPU adapters without float32-filterable feature
         var gpuTex = new GpuTexture(
             _ctx,
             cpuData.Width,
             cpuData.Height,
-            TextureFormat.Rgba16Float,
-            TextureUsage.TextureBinding | TextureUsage.CopyDst,
+            SDL.GPUTextureFormat.R16G16B16A16Float,
+            SDL.GPUTextureUsageFlags.Sampler,
             mipLevelCount: mipCount,
-            filter: FilterMode.Linear,
-            addressMode: AddressMode.Repeat,
+            filter: SDL.GPUFilter.Linear,
+            addressMode: SDL.GPUSamplerAddressMode.Repeat,
             label: cpuData.Name);
 
         float[] currentLevel = cpuData.Rgba32FloatData!;
@@ -269,32 +263,26 @@ public class AssetLoader
 
         MeshVertex[] verts =
         {
-            // +Z
             new(new(-hx, -hy,  hz), new(0, 0, 1), new(0, 0)),
             new(new( hx, -hy,  hz), new(0, 0, 1), new(1, 0)),
             new(new( hx,  hy,  hz), new(0, 0, 1), new(1, 1)),
             new(new(-hx,  hy,  hz), new(0, 0, 1), new(0, 1)),
-            // -Z
             new(new( hx, -hy, -hz), new(0, 0, -1), new(0, 0)),
             new(new(-hx, -hy, -hz), new(0, 0, -1), new(1, 0)),
             new(new(-hx,  hy, -hz), new(0, 0, -1), new(1, 1)),
             new(new( hx,  hy, -hz), new(0, 0, -1), new(0, 1)),
-            // +Y
             new(new(-hx,  hy,  hz), new(0, 1, 0), new(0, 0)),
             new(new( hx,  hy,  hz), new(0, 1, 0), new(1, 0)),
             new(new( hx,  hy, -hz), new(0, 1, 0), new(1, 1)),
             new(new(-hx,  hy, -hz), new(0, 1, 0), new(0, 1)),
-            // -Y
             new(new(-hx, -hy, -hz), new(0, -1, 0), new(0, 0)),
             new(new( hx, -hy, -hz), new(0, -1, 0), new(1, 0)),
             new(new( hx, -hy,  hz), new(0, -1, 0), new(1, 1)),
             new(new(-hx, -hy,  hz), new(0, -1, 0), new(0, 1)),
-            // +X
             new(new( hx, -hy,  hz), new(1, 0, 0), new(0, 0)),
             new(new( hx, -hy, -hz), new(1, 0, 0), new(1, 0)),
             new(new( hx,  hy, -hz), new(1, 0, 0), new(1, 1)),
             new(new( hx,  hy,  hz), new(1, 0, 0), new(0, 1)),
-            // -X
             new(new(-hx, -hy, -hz), new(-1, 0, 0), new(0, 0)),
             new(new(-hx, -hy,  hz), new(-1, 0, 0), new(1, 0)),
             new(new(-hx,  hy,  hz), new(-1, 0, 0), new(1, 1)),
@@ -351,5 +339,12 @@ public class AssetLoader
         };
         inst.Materials.Add(mat);
         return inst;
+    }
+
+    public void Dispose()
+    {
+        foreach (var kv in _envCache)
+            kv.Value.Gpu.Dispose();
+        _envCache.Clear();
     }
 }

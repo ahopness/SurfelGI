@@ -1,8 +1,8 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.Scene;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
@@ -20,30 +20,27 @@ public struct ResolveUniforms
     public uint Frame;
 }
 
-public unsafe class SurfelGiResolvePass : IDisposable
+public sealed class SurfelGiResolvePass : IDisposable
 {
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
-    private readonly GpuBuffer<ResolveUniforms> _uniformBuffer;
-    private readonly ComputePipeline* _pipeline;
+    private readonly SdlGpuContext _ctx;
+    private readonly IntPtr _pipeline;
 
     public GpuTexture OutputTexture { get; }
 
-    public SurfelGiResolvePass(WebGpuContext ctx, ShaderManager shaders)
+    public SurfelGiResolvePass(SdlGpuContext ctx, ShaderManager shaders)
     {
         _ctx = ctx;
-        _shaders = shaders;
-        _uniformBuffer = new GpuBuffer<ResolveUniforms>(ctx, 1, BufferUsage.Uniform, "ResolveUniforms");
         OutputTexture = new GpuTexture(
             ctx,
             ctx.Width,
             ctx.Height,
-            TextureFormat.Rgba16Float,
-            TextureUsage.StorageBinding | TextureUsage.TextureBinding,
-            filter: FilterMode.Linear,
+            GPUTextureFormat.R16G16B16A16Float,
+            GPUTextureUsageFlags.ComputeStorageWrite | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest,
+            addressMode: GPUSamplerAddressMode.ClampToEdge,
             label: "SurfelGiOutput");
 
-        _pipeline = _shaders.GetOrCreateComputePipeline("surfel_resolve.wgsl", "main");
+        _pipeline = shaders.GetOrCreateComputePipeline("surfel_resolve.comp");
     }
 
     public void Resize(int width, int height)
@@ -52,12 +49,13 @@ public unsafe class SurfelGiResolvePass : IDisposable
     }
 
     public void Run(
-        CommandEncoder* encoder,
+        IntPtr command,
         Camera camera,
         GBufferPass gbuffer,
         SurfelPool pool,
         SurfelHashGrid grid,
-        OcclusionSettings occlusion, bool halfResolution = true)
+        OcclusionSettings occlusion,
+        bool halfResolution = true)
     {
         int width = halfResolution ? (gbuffer.Width + 1) / 2 : gbuffer.Width;
         int height = halfResolution ? (gbuffer.Height + 1) / 2 : gbuffer.Height;
@@ -78,39 +76,33 @@ public unsafe class SurfelGiResolvePass : IDisposable
             ResolveOffset = writeOffset,
             Frame = _ctx.FrameIndex
         };
-        _uniformBuffer.UploadSingle(in uData);
 
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[9]
-        {
-            _uniformBuffer.AsBindGroupEntry(0),
-            gbuffer.DepthTexture.AsTextureEntry(1),
-            gbuffer.NormalTexture.AsTextureEntry(2),
-            pool.SurfelBuffer.AsBindGroupEntry(3),
-            pool.MomentsBuffer.AsBindGroupEntry(4),
-            grid.OffsetsAndListBuffer.AsBindGroupEntry(5),
-            pool.TouchedAtomicBuffer.AsBindGroupEntry(6),
-            pool.SurfelDepthBuffer.AsBindGroupEntry(7),
-            OutputTexture.AsTextureEntry(8)
-        };
+        GPUStorageTextureReadWriteBinding[] rwTex = [OutputTexture.AsReadWriteBinding()];
+        GPUStorageBufferReadWriteBinding[] rwBuf = [pool.TouchedAtomicBuffer.AsReadWriteBinding()];
+        GPUTextureSamplerBinding[] samplers =
+        [
+            gbuffer.DepthTexture.Binding,
+            gbuffer.NormalTexture.Binding
+        ];
+        IntPtr[] ro =
+        [
+            pool.SurfelBuffer.Handle,
+            pool.MomentsBuffer.Handle,
+            grid.OffsetsAndListBuffer.Handle,
+            pool.SurfelDepthBuffer.Handle
+        ];
 
-        BindGroup* bg = _shaders.CreateBindGroup(_pipeline, 0, entries, "SurfelResolveBG");
-
-        var passDesc = new ComputePassDescriptor();
-        ComputePassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginComputePass(encoder, &passDesc);
-        _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, _pipeline);
-        _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bg, 0, null);
-        uint gx = (uint)((width + 7) / 8);
-        uint gy = (uint)((height + 7) / 8);
-        _ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(pass, gx, gy, 1);
-        _ctx.Wgpu.ComputePassEncoderEnd(pass);
-
-        _ctx.Wgpu.ComputePassEncoderRelease(pass);
-        _ctx.Wgpu.BindGroupRelease(bg);
+        IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, rwTex, 1, rwBuf, 1));
+        BindGPUComputePipeline(pass, _pipeline);
+        BindGPUComputeSamplers(pass, 0, samplers, (uint)samplers.Length);
+        BindGPUComputeStorageBuffers(pass, 0, ro, (uint)ro.Length);
+        ShaderManager.PushComputeUniform(command, in uData);
+        DispatchGPUCompute(pass, (uint)((width + 7) / 8), (uint)((height + 7) / 8), 1);
+        EndGPUComputePass(pass);
     }
 
     public void Dispose()
     {
         OutputTexture.Dispose();
-        _uniformBuffer.Dispose();
     }
 }

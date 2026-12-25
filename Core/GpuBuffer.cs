@@ -1,32 +1,31 @@
 using System.Runtime.CompilerServices;
-using Silk.NET.Core.Native;
-using Silk.NET.WebGPU;
-using Buffer = Silk.NET.WebGPU.Buffer;
+using System.Runtime.InteropServices;
+using static SDL3.SDL;
 
 namespace SurfelGI.Core;
 
-public unsafe class GpuBuffer<T> : IDisposable where T : unmanaged
+public sealed unsafe class GpuBuffer<T> : IDisposable where T : unmanaged
 {
-    private readonly WebGpuContext _ctx;
-    public Buffer* Handle { get; private set; }
+    private readonly SdlGpuContext _ctx;
+    public IntPtr Handle { get; private set; }
     public int Count { get; private set; }
-    public ulong SizeInBytes { get; private set; }
-    public BufferUsage Usage { get; }
+    public uint SizeInBytes { get; private set; }
+    public GPUBufferUsageFlags Usage { get; }
     public string Label { get; }
     public int Version { get; private set; }
 
-    public GpuBuffer(WebGpuContext ctx, int count, BufferUsage usage, string label = "")
+    public GpuBuffer(SdlGpuContext ctx, int count, GPUBufferUsageFlags usage, string label = "")
     {
         _ctx = ctx;
-        Usage = usage | BufferUsage.CopyDst;
+        Usage = usage;
         Label = label;
         Allocate(count);
     }
 
-    public GpuBuffer(WebGpuContext ctx, ReadOnlySpan<T> initialData, BufferUsage usage, string label = "")
+    public GpuBuffer(SdlGpuContext ctx, ReadOnlySpan<T> initialData, GPUBufferUsageFlags usage, string label = "")
     {
         _ctx = ctx;
-        Usage = usage | BufferUsage.CopyDst;
+        Usage = usage;
         Label = label;
         Allocate(Math.Max(1, initialData.Length));
         if (!initialData.IsEmpty)
@@ -35,87 +34,79 @@ public unsafe class GpuBuffer<T> : IDisposable where T : unmanaged
 
     private void Allocate(int count)
     {
-        if (Handle != null)
+        if (Handle != IntPtr.Zero)
         {
-            _ctx.Wgpu.BufferDestroy(Handle);
-            _ctx.Wgpu.BufferRelease(Handle);
-            Handle = null;
+            ReleaseGPUBuffer(_ctx.Device, Handle);
+            Handle = IntPtr.Zero;
         }
 
         Count = Math.Max(1, count);
-        SizeInBytes = (ulong)Count * (ulong)sizeof(T);
-        // Align to 4 bytes minimum (or 16 for uniform buffers)
-        if ((Usage & BufferUsage.Uniform) != 0)
-            SizeInBytes = (SizeInBytes + 15UL) & ~15UL;
-        else
-            SizeInBytes = (SizeInBytes + 3UL) & ~3UL;
+        ulong rawSize = (ulong)Count * (ulong)sizeof(T);
+        SizeInBytes = checked((uint)Math.Max(4UL, (rawSize + 3UL) & ~3UL));
 
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr(Label);
-        try
+        var desc = new GPUBufferCreateInfo
         {
-            var desc = new BufferDescriptor
-            {
-                Label = labelPtr,
-                Size = SizeInBytes,
-                Usage = Usage,
-                MappedAtCreation = false
-            };
-            Handle = _ctx.Wgpu.DeviceCreateBuffer(_ctx.Device, &desc);
-            Version++;
-        }
-        finally
-        {
-            SilkMarshal.Free((nint)labelPtr);
-        }
+            Usage = Usage,
+            Size = SizeInBytes
+        };
+        Handle = SdlGpuContext.Check(CreateGPUBuffer(_ctx.Device, in desc));
+        if (!string.IsNullOrEmpty(Label))
+            SetGPUBufferName(_ctx.Device, Handle, Label);
+        Version++;
     }
 
     public bool EnsureCapacity(int neededCount)
     {
-        if (neededCount <= Count && Handle != null)
+        if (neededCount <= Count && Handle != IntPtr.Zero)
             return false;
 
         Allocate(neededCount);
         return true;
     }
 
-    public void Upload(ReadOnlySpan<T> data, ulong dstOffsetElements = 0)
+    public void Upload(ReadOnlySpan<T> data, uint dstOffsetElements = 0)
     {
-        if (data.IsEmpty) return;
-        ulong byteOffset = dstOffsetElements * (ulong)sizeof(T);
-        ulong byteSize = (ulong)data.Length * (ulong)sizeof(T);
-        fixed (T* ptr = data)
+        if (data.IsEmpty)
+            return;
+
+        ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
+        uint dstOffsetBytes = checked(dstOffsetElements * (uint)sizeof(T));
+        uint byteSize = checked((uint)bytes.Length);
+
+        _ctx.Upload(bytes, (pass, transfer) =>
         {
-            _ctx.Wgpu.QueueWriteBuffer(_ctx.Queue, Handle, byteOffset, ptr, (nuint)byteSize);
-        }
+            var src = new GPUTransferBufferLocation
+            {
+                TransferBuffer = transfer,
+                Offset = 0
+            };
+            var dst = new GPUBufferRegion
+            {
+                Buffer = Handle,
+                Offset = dstOffsetBytes,
+                Size = byteSize
+            };
+            UploadToGPUBuffer(pass, in src, in dst, false);
+        });
     }
 
-    public void UploadSingle(in T value, ulong dstOffsetElements = 0)
+    public void UploadSingle(in T value, uint dstOffsetElements = 0)
     {
-        ulong byteOffset = dstOffsetElements * (ulong)sizeof(T);
-        fixed (T* ptr = &value)
-        {
-            _ctx.Wgpu.QueueWriteBuffer(_ctx.Queue, Handle, byteOffset, ptr, (nuint)sizeof(T));
-        }
+        Upload(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in value), 1), dstOffsetElements);
     }
 
-    public BindGroupEntry AsBindGroupEntry(uint binding)
+    public GPUStorageBufferReadWriteBinding AsReadWriteBinding(bool cycle = false) => new()
     {
-        return new BindGroupEntry
-        {
-            Binding = binding,
-            Buffer = Handle,
-            Offset = 0,
-            Size = SizeInBytes
-        };
-    }
+        Buffer = Handle,
+        Cycle = cycle ? (byte)1 : (byte)0
+    };
 
     public void Dispose()
     {
-        if (Handle != null)
+        if (Handle != IntPtr.Zero)
         {
-            _ctx.Wgpu.BufferDestroy(Handle);
-            _ctx.Wgpu.BufferRelease(Handle);
-            Handle = null;
+            ReleaseGPUBuffer(_ctx.Device, Handle);
+            Handle = IntPtr.Zero;
         }
     }
 }

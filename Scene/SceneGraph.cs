@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
+using SDL3;
 using SurfelGI.Core;
 
 namespace SurfelGI.Scene;
@@ -75,10 +76,10 @@ public class GpuMeshBuffers : IDisposable
     public GpuBuffer<uint> IndexBuffer { get; }
     public int IndexCount { get; }
 
-    public GpuMeshBuffers(WebGpuContext ctx, CpuMesh mesh)
+    public GpuMeshBuffers(SdlGpuContext ctx, CpuMesh mesh)
     {
-        VertexBuffer = new GpuBuffer<MeshVertex>(ctx, mesh.Vertices, Silk.NET.WebGPU.BufferUsage.Vertex, $"{mesh.Name}_VB");
-        IndexBuffer = new GpuBuffer<uint>(ctx, mesh.Indices, Silk.NET.WebGPU.BufferUsage.Index, $"{mesh.Name}_IB");
+        VertexBuffer = new GpuBuffer<MeshVertex>(ctx, mesh.Vertices, SDL.GPUBufferUsageFlags.Vertex, $"{mesh.Name}_VB");
+        IndexBuffer = new GpuBuffer<uint>(ctx, mesh.Indices, SDL.GPUBufferUsageFlags.Index, $"{mesh.Name}_IB");
         IndexCount = mesh.Indices.Length;
     }
 

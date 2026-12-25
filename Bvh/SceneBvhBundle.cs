@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.Numerics;
-using Silk.NET.WebGPU;
+using SDL3;
 using SurfelGI.Core;
 using SurfelGI.Scene;
 
@@ -28,7 +28,7 @@ public class SceneBvhBundle : IDisposable
         DiffuseArrayTex = diffuseArrayTex;
     }
 
-    public static SceneBvhBundle Create(WebGpuContext ctx, SceneGraph scene)
+    public static SceneBvhBundle Create(SdlGpuContext ctx, SceneGraph scene)
     {
         var sw = Stopwatch.StartNew();
         var (diffuseArrayTex, materialIdByUuid) = DiffuseArrayBaker.BuildDiffuseArrayTexture(ctx, scene, 1024);
@@ -48,8 +48,6 @@ public class SceneBvhBundle : IDisposable
             {
                 var mat = grp.MaterialIndex < inst.Materials.Count ? inst.Materials[grp.MaterialIndex] : null;
                 int matId = mat != null && materialIdByUuid.TryGetValue(mat.Uuid, out int foundId) ? foundId : 0;
-                // Material IDs live in the vertex attributes, so share vertices
-                // within a material group, never across material boundaries.
                 var vertexRemap = new Dictionary<uint, uint>();
 
                 int end = Math.Min(mesh.Indices.Length, grp.StartIndex + grp.IndexCount);
@@ -86,10 +84,11 @@ public class SceneBvhBundle : IDisposable
         sw.Stop();
         Console.WriteLine($"[BVH] Built {reorderedIndices.Length} triangles ({bvhNodes.Length} nodes) in {sw.ElapsedMilliseconds} ms");
 
-        var bvhBuf = new GpuBuffer<BvhNodeGpu>(ctx, bvhNodes, BufferUsage.Storage, "BVH_Nodes");
-        var posBuf = new GpuBuffer<Vector4>(ctx, posArray, BufferUsage.Storage, "BVH_Positions");
-        var idxBuf = new GpuBuffer<Vector4>(ctx, reorderedIndices, BufferUsage.Storage, "BVH_Indices");
-        var attrBuf = new GpuBuffer<Vector4>(ctx, attrArray, BufferUsage.Storage, "BVH_Attributes");
+        var usage = SDL.GPUBufferUsageFlags.ComputeStorageRead;
+        var bvhBuf = new GpuBuffer<BvhNodeGpu>(ctx, bvhNodes, usage, "BVH_Nodes");
+        var posBuf = new GpuBuffer<Vector4>(ctx, posArray, usage, "BVH_Positions");
+        var idxBuf = new GpuBuffer<Vector4>(ctx, reorderedIndices, usage, "BVH_Indices");
+        var attrBuf = new GpuBuffer<Vector4>(ctx, attrArray, usage, "BVH_Attributes");
 
         return new SceneBvhBundle(bvhBuf, posBuf, idxBuf, attrBuf, diffuseArrayTex);
     }

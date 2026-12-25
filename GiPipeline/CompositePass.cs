@@ -1,9 +1,8 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
-using Silk.NET.Core.Native;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.Scene;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
@@ -27,84 +26,64 @@ public struct CompositeUniforms
     public float ShadowBias;
     public float Exposure;
     public uint CsmEnabled;
-    public uint Pad0;
+    public uint EncodeSrgb;
 }
 
-public unsafe class CompositePass : IDisposable
+public sealed unsafe class CompositePass : IDisposable
 {
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
-    private readonly GpuBuffer<CompositeUniforms> _uniformBuffer;
-    private RenderPipeline* _pipeline;
+    private readonly SdlGpuContext _ctx;
+    private readonly IntPtr _pipeline;
 
-    public CompositePass(WebGpuContext ctx, ShaderManager shaders)
+    public CompositePass(SdlGpuContext ctx, ShaderManager shaders)
     {
         _ctx = ctx;
-        _shaders = shaders;
-        _uniformBuffer = new GpuBuffer<CompositeUniforms>(ctx, 1, BufferUsage.Uniform, "CompositeUniforms");
-        CreatePipeline();
-    }
 
-    private void CreatePipeline()
-    {
-        ShaderModule* module = _shaders.GetOrCreateModule("direct_csm_composite.wgsl");
-
-        var colorTarget = new ColorTargetState
-        {
-            Format = _ctx.SwapchainFormat,
-            WriteMask = ColorWriteMask.All
-        };
-
-        byte* vsEntry = (byte*)SilkMarshal.StringToPtr("vs_fullscreen");
-        byte* fsEntry = (byte*)SilkMarshal.StringToPtr("fs_main");
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr("CompositePipeline");
-
+        IntPtr vs = shaders.LoadGraphicsShader("direct_csm_composite.vert", GPUShaderStage.Vertex);
+        IntPtr fs = shaders.LoadGraphicsShader("direct_csm_composite.frag", GPUShaderStage.Fragment);
         try
         {
-            var fragState = new FragmentState
+            var colorTarget = new GPUColorTargetDescription
             {
-                Module = module,
-                EntryPoint = fsEntry,
-                TargetCount = 1,
-                Targets = &colorTarget
+                Format = _ctx.SwapchainFormat
             };
 
-            var desc = new RenderPipelineDescriptor
+            var info = new GPUGraphicsPipelineCreateInfo
             {
-                Label = labelPtr,
-                Vertex = new VertexState
+                VertexShader = vs,
+                FragmentShader = fs,
+                VertexInputState = new GPUVertexInputState(),
+                PrimitiveType = GPUPrimitiveType.TriangleList,
+                RasterizerState = new GPURasterizerState
                 {
-                    Module = module,
-                    EntryPoint = vsEntry,
-                    BufferCount = 0,
-                    Buffers = null
+                    FillMode = GPUFillMode.Fill,
+                    CullMode = GPUCullMode.None,
+                    FrontFace = GPUFrontFace.CounterClockwise
                 },
-                Primitive = new PrimitiveState
+                MultisampleState = new GPUMultisampleState { SampleCount = GPUSampleCount.SampleCount1 },
+                DepthStencilState = new GPUDepthStencilState
                 {
-                    Topology = PrimitiveTopology.TriangleList,
-                    CullMode = CullMode.None
+                    EnableDepthTest = false,
+                    EnableDepthWrite = false
                 },
-                Multisample = new MultisampleState
+                TargetInfo = new GPUGraphicsPipelineTargetInfo
                 {
-                    Count = 1,
-                    Mask = ~0u
-                },
-                Fragment = &fragState
+                    ColorTargetDescriptions = (IntPtr)(&colorTarget),
+                    NumColorTargets = 1,
+                    HasDepthStencilTarget = false
+                }
             };
-
-            _pipeline = _ctx.Wgpu.DeviceCreateRenderPipeline(_ctx.Device, &desc);
+            _pipeline = SdlGpuContext.Check(CreateGPUGraphicsPipeline(_ctx.Device, in info));
         }
         finally
         {
-            SilkMarshal.Free((nint)vsEntry);
-            SilkMarshal.Free((nint)fsEntry);
-            SilkMarshal.Free((nint)labelPtr);
+            ReleaseGPUShader(_ctx.Device, vs);
+            ReleaseGPUShader(_ctx.Device, fs);
         }
     }
 
     public void Execute(
-        CommandEncoder* encoder,
-        TextureView* targetView,
+        IntPtr command,
+        IntPtr targetTexture,
         Camera camera,
         SceneGraph scene,
         GBufferPass gbuffer,
@@ -114,9 +93,6 @@ public unsafe class CompositePass : IDisposable
         GiTransportSettings transport)
     {
         var light = scene.DirLight;
-        Vector3 lightDir = light.GetLightDirectionToSource();
-        Vector3 lightColor = light.Color * light.Intensity;
-
         var uData = new CompositeUniforms
         {
             ProjInv = camera.ProjectionMatrixInverse,
@@ -127,60 +103,46 @@ public unsafe class CompositePass : IDisposable
             CsmLightViewProj2 = csm.CascadeViewProj[2],
             CsmLightViewProj3 = csm.CascadeViewProj[3],
             CsmSplits = csm.CascadeSplits,
-            LightDir = new Vector4(lightDir, 0f),
-            LightColor = new Vector4(lightColor, 1f),
+            LightDir = new Vector4(light.GetLightDirectionToSource(), 0f),
+            LightColor = new Vector4(light.Color * light.Intensity, 1f),
             CamPos = new Vector4(camera.Position, 1f),
             ScreenSize = new Vector2(gbuffer.Width, gbuffer.Height),
             GiMode = (uint)transport.Mode,
             IndirectIntensity = transport.IndirectIntensity,
             ShadowBias = light.ShadowBias,
             Exposure = MathF.Max(0f, transport.Exposure),
-            CsmEnabled = light.CastShadow ? 1u : 0u
+            CsmEnabled = light.CastShadow ? 1u : 0u,
+            EncodeSrgb = _ctx.EncodeSrgb ? 1u : 0u
         };
-        _uniformBuffer.UploadSingle(in uData);
 
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[8]
+        var colorAttach = new GPUColorTargetInfo
         {
-            _uniformBuffer.AsBindGroupEntry(0),
-            gbuffer.DepthTexture.AsTextureEntry(1),
-            gbuffer.NormalTexture.AsTextureEntry(2),
-            gbuffer.AlbedoTexture.AsTextureEntry(3),
-            resolvePass.OutputTexture.AsTextureEntry(4),
-            envTex.AsTextureEntry(5),
-            envTex.AsSamplerEntry(6),
-            csm.ShadowMapArray.AsTextureEntry(7)
+            Texture = targetTexture,
+            LoadOp = GPULoadOp.Clear,
+            StoreOp = GPUStoreOp.Store,
+            ClearColor = new FColor { R = 0.12f, G = 0.12f, B = 0.15f, A = 1.0f }
         };
 
-        BindGroup* bg = _shaders.CreateBindGroup(_pipeline, 0, entries, "CompositeBG");
+        IntPtr pass = SdlGpuContext.Check(BeginGPURenderPass(command, (IntPtr)(&colorAttach), 1, IntPtr.Zero));
+        BindGPUGraphicsPipeline(pass, _pipeline);
+        ShaderManager.PushFragmentUniform(command, in uData);
 
-        var colorAttach = new RenderPassColorAttachment
-        {
-            View = targetView,
-            LoadOp = LoadOp.Clear,
-            StoreOp = StoreOp.Store,
-            ClearValue = new Color(0.12, 0.12, 0.15, 1.0)
-        };
-
-        var passDesc = new RenderPassDescriptor
-        {
-            ColorAttachmentCount = 1,
-            ColorAttachments = &colorAttach,
-            DepthStencilAttachment = null
-        };
-
-        RenderPassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginRenderPass(encoder, &passDesc);
-        _ctx.Wgpu.RenderPassEncoderSetPipeline(pass, _pipeline);
-        _ctx.Wgpu.RenderPassEncoderSetBindGroup(pass, 0, bg, 0, null);
-        _ctx.Wgpu.RenderPassEncoderDraw(pass, 3, 1, 0, 0);
-        _ctx.Wgpu.RenderPassEncoderEnd(pass);
-
-        _ctx.Wgpu.RenderPassEncoderRelease(pass);
-        _ctx.Wgpu.BindGroupRelease(bg);
+        GPUTextureSamplerBinding[] samplers =
+        [
+            gbuffer.DepthTexture.Binding,
+            gbuffer.NormalTexture.Binding,
+            gbuffer.AlbedoTexture.Binding,
+            resolvePass.OutputTexture.Binding,
+            envTex.Binding,
+            csm.ShadowMapArray.Binding
+        ];
+        BindGPUFragmentSamplers(pass, 0, samplers, (uint)samplers.Length);
+        DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        EndGPURenderPass(pass);
     }
 
     public void Dispose()
     {
-        if (_pipeline != null) _ctx.Wgpu.RenderPipelineRelease(_pipeline);
-        _uniformBuffer.Dispose();
+        ReleaseGPUGraphicsPipeline(_ctx.Device, _pipeline);
     }
 }

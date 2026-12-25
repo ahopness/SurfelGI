@@ -1,8 +1,8 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.Scene;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
@@ -23,15 +23,13 @@ public struct FindMissingUniforms
     public uint Pad2;
 }
 
-public unsafe class SurfelFindMissingPass : IDisposable
+public sealed class SurfelFindMissingPass : IDisposable
 {
     private const int GroupSizeX = 8;
     private const int GroupSizeY = 8;
 
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
-    private readonly GpuBuffer<FindMissingUniforms> _uniformBuffer;
-    private readonly ComputePipeline* _pipeline;
+    private readonly SdlGpuContext _ctx;
+    private readonly IntPtr _pipeline;
     private readonly SurfelSpawnScheduler _scheduler;
 
     public Vector3 CameraPosition { get; private set; }
@@ -40,19 +38,18 @@ public unsafe class SurfelFindMissingPass : IDisposable
     public GpuBuffer<Vector4> CandidatePackedBuffer { get; }
     public GpuBuffer<Vector4> TileIrradianceBuffer { get; }
 
-    public SurfelFindMissingPass(WebGpuContext ctx, ShaderManager shaders)
+    public SurfelFindMissingPass(SdlGpuContext ctx, ShaderManager shaders)
     {
         _ctx = ctx;
         _scheduler = new SurfelSpawnScheduler(ctx, shaders);
-        _shaders = shaders;
-        _uniformBuffer = new GpuBuffer<FindMissingUniforms>(ctx, 1, BufferUsage.Uniform, "FindMissingUniforms");
 
+        var rwUsage = GPUBufferUsageFlags.ComputeStorageRead | GPUBufferUsageFlags.ComputeStorageWrite;
         const int initialTiles = 4096;
-        TileAllocBuffer = new GpuBuffer<int>(ctx, initialTiles * 2, BufferUsage.Storage, "TileAllocBuffer");
-        CandidatePackedBuffer = new GpuBuffer<Vector4>(ctx, initialTiles, BufferUsage.Storage, "CandidatePackedBuffer");
-        TileIrradianceBuffer = new GpuBuffer<Vector4>(ctx, initialTiles, BufferUsage.Storage, "TileIrradianceBuffer");
+        TileAllocBuffer = new GpuBuffer<int>(ctx, initialTiles * 2, rwUsage, "TileAllocBuffer");
+        CandidatePackedBuffer = new GpuBuffer<Vector4>(ctx, initialTiles, rwUsage, "CandidatePackedBuffer");
+        TileIrradianceBuffer = new GpuBuffer<Vector4>(ctx, initialTiles, rwUsage, "TileIrradianceBuffer");
 
-        _pipeline = _shaders.GetOrCreateComputePipeline("surfel_find_missing.wgsl", "main");
+        _pipeline = shaders.GetOrCreateComputePipeline("surfel_find_missing.comp");
     }
 
     private void EnsureTileBuffers(int tileCount)
@@ -64,7 +61,7 @@ public unsafe class SurfelFindMissingPass : IDisposable
     }
 
     public int Run(
-        CommandEncoder* encoder,
+        IntPtr command,
         Camera camera,
         GBufferPass gbuffer,
         SurfelPool pool,
@@ -95,35 +92,35 @@ public unsafe class SurfelFindMissingPass : IDisposable
             Frame = _ctx.FrameIndex,
             ReadOffset = readOffset
         };
-        _uniformBuffer.UploadSingle(in uData);
 
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[10]
-        {
-            _uniformBuffer.AsBindGroupEntry(0),
-            gbuffer.DepthTexture.AsTextureEntry(1),
-            gbuffer.NormalTexture.AsTextureEntry(2),
-            pool.SurfelBuffer.AsBindGroupEntry(3),
-            grid.OffsetsAndListBuffer.AsBindGroupEntry(4),
-            pool.MomentsBuffer.AsBindGroupEntry(5),
-            pool.TouchedAtomicBuffer.AsBindGroupEntry(6),
-            TileAllocBuffer.AsBindGroupEntry(7),
-            CandidatePackedBuffer.AsBindGroupEntry(8),
-            TileIrradianceBuffer.AsBindGroupEntry(9)
-        };
+        GPUStorageBufferReadWriteBinding[] rw =
+        [
+            pool.TouchedAtomicBuffer.AsReadWriteBinding(),
+            TileAllocBuffer.AsReadWriteBinding(),
+            CandidatePackedBuffer.AsReadWriteBinding(),
+            TileIrradianceBuffer.AsReadWriteBinding()
+        ];
+        GPUTextureSamplerBinding[] samplers =
+        [
+            gbuffer.DepthTexture.Binding,
+            gbuffer.NormalTexture.Binding
+        ];
+        IntPtr[] ro =
+        [
+            pool.SurfelBuffer.Handle,
+            grid.OffsetsAndListBuffer.Handle,
+            pool.MomentsBuffer.Handle
+        ];
 
-        BindGroup* bg = _shaders.CreateBindGroup(_pipeline, 0, entries, "FindMissingBG");
+        IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rw, (uint)rw.Length));
+        BindGPUComputePipeline(pass, _pipeline);
+        BindGPUComputeSamplers(pass, 0, samplers, (uint)samplers.Length);
+        BindGPUComputeStorageBuffers(pass, 0, ro, (uint)ro.Length);
+        ShaderManager.PushComputeUniform(command, in uData);
+        DispatchGPUCompute(pass, (uint)tileW, (uint)tileH, 1);
+        EndGPUComputePass(pass);
 
-        var passDesc = new ComputePassDescriptor();
-        ComputePassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginComputePass(encoder, &passDesc);
-        _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, _pipeline);
-        _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bg, 0, null);
-        _ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(pass, (uint)tileW, (uint)tileH, 1);
-        _ctx.Wgpu.ComputePassEncoderEnd(pass);
-
-        _ctx.Wgpu.ComputePassEncoderRelease(pass);
-        _ctx.Wgpu.BindGroupRelease(bg);
-
-        _scheduler.Run(encoder, TileAllocBuffer, tileCount, _ctx.FrameIndex);
+        _scheduler.Run(command, TileAllocBuffer, tileCount, _ctx.FrameIndex);
         return tileCount;
     }
 
@@ -133,6 +130,5 @@ public unsafe class SurfelFindMissingPass : IDisposable
         TileIrradianceBuffer.Dispose();
         CandidatePackedBuffer.Dispose();
         TileAllocBuffer.Dispose();
-        _uniformBuffer.Dispose();
     }
 }

@@ -1,8 +1,8 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.Scene;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
@@ -17,51 +17,44 @@ public struct GridUniforms
     public int Pad0;
 }
 
-public unsafe class SurfelHashGrid : IDisposable
+public sealed class SurfelHashGrid : IDisposable
 {
     private const int WorkgroupSize = 512;
     private const int SegmentSize = WorkgroupSize * 2;
 
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
-
     public GpuBuffer<int> OffsetsAndListBuffer { get; }
     public GpuBuffer<int> SegmentSumBuffer { get; }
-    private readonly GpuBuffer<GridUniforms> _uniformBuffer;
     private readonly int _segments;
 
-    private readonly ComputePipeline* _clearPipeline;
-    private readonly ComputePipeline* _countPipeline;
-    private readonly ComputePipeline* _scanSegPipeline;
-    private readonly ComputePipeline* _collectSegPipeline;
-    private readonly ComputePipeline* _segPrefixPipeline;
-    private readonly ComputePipeline* _mergePipeline;
-    private readonly ComputePipeline* _slotPipeline;
+    private readonly IntPtr _clearPipeline;
+    private readonly IntPtr _countPipeline;
+    private readonly IntPtr _scanSegPipeline;
+    private readonly IntPtr _collectSegPipeline;
+    private readonly IntPtr _segPrefixPipeline;
+    private readonly IntPtr _mergePipeline;
+    private readonly IntPtr _slotPipeline;
 
-    public SurfelHashGrid(WebGpuContext ctx, ShaderManager shaders)
+    public SurfelHashGrid(SdlGpuContext ctx, ShaderManager shaders)
     {
-        _ctx = ctx;
-        _shaders = shaders;
-
         int headerSize = Constants.TOTAL_CELLS + 1;
         int listSize = (Constants.TOTAL_CELLS + 1) * Constants.MAX_SURFELS_PER_CELL;
         int needed = headerSize + listSize;
 
-        OffsetsAndListBuffer = new GpuBuffer<int>(ctx, needed, BufferUsage.Storage, "OffsetsAndList");
+        var rwUsage = GPUBufferUsageFlags.ComputeStorageRead | GPUBufferUsageFlags.ComputeStorageWrite;
+        OffsetsAndListBuffer = new GpuBuffer<int>(ctx, needed, rwUsage, "OffsetsAndList");
         _segments = Math.Max(1, (int)Math.Ceiling((Constants.TOTAL_CELLS + 1.0) / SegmentSize));
-        SegmentSumBuffer = new GpuBuffer<int>(ctx, _segments, BufferUsage.Storage, "SegmentSums");
-        _uniformBuffer = new GpuBuffer<GridUniforms>(ctx, 1, BufferUsage.Uniform, "GridUniforms");
+        SegmentSumBuffer = new GpuBuffer<int>(ctx, _segments, rwUsage, "SegmentSums");
 
-        _clearPipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_clear");
-        _countPipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_count");
-        _scanSegPipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_scan_seg");
-        _collectSegPipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_collect_seg");
-        _segPrefixPipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_seg_prefix");
-        _mergePipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_merge");
-        _slotPipeline = _shaders.GetOrCreateComputePipeline("surfel_grid_build.wgsl", "grid_slot");
+        _clearPipeline = shaders.GetOrCreateComputePipeline("surfel_grid_clear.comp");
+        _countPipeline = shaders.GetOrCreateComputePipeline("surfel_grid_count.comp");
+        _scanSegPipeline = shaders.GetOrCreateComputePipeline("surfel_grid_scan_seg.comp");
+        _collectSegPipeline = shaders.GetOrCreateComputePipeline("surfel_grid_collect_seg.comp");
+        _segPrefixPipeline = shaders.GetOrCreateComputePipeline("surfel_grid_seg_prefix.comp");
+        _mergePipeline = shaders.GetOrCreateComputePipeline("surfel_grid_merge.comp");
+        _slotPipeline = shaders.GetOrCreateComputePipeline("surfel_grid_slot.comp");
     }
 
-    public void Build(CommandEncoder* encoder, SurfelPool pool, Camera camera, GpuBuffer<uint>? indirectArgs = null)
+    public void Build(IntPtr command, SurfelPool pool, Camera camera, GpuBuffer<uint>? indirectArgs = null)
     {
         Vector3 gridOrigin = Constants.SnapToSurfelGridOrigin(camera.Position);
         var uData = new GridUniforms
@@ -72,63 +65,92 @@ public unsafe class SurfelHashGrid : IDisposable
             Segments = _segments,
             ListCapacity = OffsetsAndListBuffer.Count
         };
-        _uniformBuffer.UploadSingle(in uData);
-
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[5]
-        {
-            _uniformBuffer.AsBindGroupEntry(0),
-            pool.SurfelBuffer.AsBindGroupEntry(1),
-            pool.PoolMaxAtomicBuffer.AsBindGroupEntry(2),
-            OffsetsAndListBuffer.AsBindGroupEntry(3),
-            SegmentSumBuffer.AsBindGroupEntry(4)
-        };
-
-        var passDesc = new ComputePassDescriptor();
-        ComputePassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginComputePass(encoder, &passDesc);
 
         uint clearGroups = (uint)((Constants.TOTAL_CELLS + 1 + 255) / 256);
         uint surfelGroups = (uint)((pool.Capacity + 63) / 64);
         uint collectGroups = (uint)((_segments + 63) / 64);
 
-        DispatchStep(pass, _clearPipeline, entries, clearGroups, 1, 1);
-        if (indirectArgs != null)
-            DispatchStepIndirect(pass, _countPipeline, entries, indirectArgs);
-        else
-            DispatchStep(pass, _countPipeline, entries, surfelGroups, 1, 1);
-        DispatchStep(pass, _scanSegPipeline, entries, (uint)_segments, 1, 1);
-        DispatchStep(pass, _collectSegPipeline, entries, collectGroups, 1, 1);
-        DispatchStep(pass, _segPrefixPipeline, entries, 1, 1, 1);
-        DispatchStep(pass, _mergePipeline, entries, clearGroups, 1, 1);
-        if (indirectArgs != null)
-            DispatchStepIndirect(pass, _slotPipeline, entries, indirectArgs);
-        else
-            DispatchStep(pass, _slotPipeline, entries, surfelGroups, 1, 1);
+        GPUStorageBufferReadWriteBinding[] rwList = [OffsetsAndListBuffer.AsReadWriteBinding()];
+        GPUStorageBufferReadWriteBinding[] rwSeg = [SegmentSumBuffer.AsReadWriteBinding()];
+        IntPtr[] roSurfelsAndMax = [pool.SurfelBuffer.Handle, pool.PoolMaxAtomicBuffer.Handle];
 
-        _ctx.Wgpu.ComputePassEncoderEnd(pass);
-        _ctx.Wgpu.ComputePassEncoderRelease(pass);
-    }
+        // Each stage gets its own compute pass so SDL_GPU inserts proper barriers between writes and reads.
+        // 1. Clear
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwList, 1));
+            BindGPUComputePipeline(pass, _clearPipeline);
+            ShaderManager.PushComputeUniform(command, in uData);
+            DispatchGPUCompute(pass, clearGroups, 1, 1);
+            EndGPUComputePass(pass);
+        }
 
-    private void DispatchStep(ComputePassEncoder* pass, ComputePipeline* pipeline, ReadOnlySpan<BindGroupEntry> entries, uint gx, uint gy, uint gz)
-    {
-        BindGroup* bg = _shaders.CreateBindGroup(pipeline, 0, entries, "GridBuildBG");
-        _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, pipeline);
-        _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bg, 0, null);
-        _ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(pass, gx, gy, gz);
-        _ctx.Wgpu.BindGroupRelease(bg);
-    }
+        // 2. Count
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwList, 1));
+            BindGPUComputePipeline(pass, _countPipeline);
+            BindGPUComputeStorageBuffers(pass, 0, roSurfelsAndMax, 2);
+            ShaderManager.PushComputeUniform(command, in uData);
+            if (indirectArgs != null)
+                DispatchGPUComputeIndirect(pass, indirectArgs.Handle, 0);
+            else
+                DispatchGPUCompute(pass, surfelGroups, 1, 1);
+            EndGPUComputePass(pass);
+        }
 
-    private void DispatchStepIndirect(ComputePassEncoder* pass, ComputePipeline* pipeline, ReadOnlySpan<BindGroupEntry> entries, GpuBuffer<uint> indirectArgs)
-    {
-        BindGroup* bg = _shaders.CreateBindGroup(pipeline, 0, entries, "GridBuildIndirectBG");
-        _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, pipeline);
-        _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bg, 0, null);
-        _ctx.Wgpu.ComputePassEncoderDispatchWorkgroupsIndirect(pass, indirectArgs.Handle, 0);
-        _ctx.Wgpu.BindGroupRelease(bg);
+        // 3. Scan segments
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwList, 1));
+            BindGPUComputePipeline(pass, _scanSegPipeline);
+            ShaderManager.PushComputeUniform(command, in uData);
+            DispatchGPUCompute(pass, (uint)_segments, 1, 1);
+            EndGPUComputePass(pass);
+        }
+
+        // 4. Collect segment sums
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwSeg, 1));
+            BindGPUComputePipeline(pass, _collectSegPipeline);
+            BindGPUComputeStorageBuffers(pass, 0, [OffsetsAndListBuffer.Handle], 1);
+            ShaderManager.PushComputeUniform(command, in uData);
+            DispatchGPUCompute(pass, collectGroups, 1, 1);
+            EndGPUComputePass(pass);
+        }
+
+        // 5. Prefix sum over segment sums
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwSeg, 1));
+            BindGPUComputePipeline(pass, _segPrefixPipeline);
+            ShaderManager.PushComputeUniform(command, in uData);
+            DispatchGPUCompute(pass, 1, 1, 1);
+            EndGPUComputePass(pass);
+        }
+
+        // 6. Merge segment sums back into offsets
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwList, 1));
+            BindGPUComputePipeline(pass, _mergePipeline);
+            BindGPUComputeStorageBuffers(pass, 0, [SegmentSumBuffer.Handle], 1);
+            ShaderManager.PushComputeUniform(command, in uData);
+            DispatchGPUCompute(pass, clearGroups, 1, 1);
+            EndGPUComputePass(pass);
+        }
+
+        // 7. Slot surfels into flat list
+        {
+            IntPtr pass = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwList, 1));
+            BindGPUComputePipeline(pass, _slotPipeline);
+            BindGPUComputeStorageBuffers(pass, 0, roSurfelsAndMax, 2);
+            ShaderManager.PushComputeUniform(command, in uData);
+            if (indirectArgs != null)
+                DispatchGPUComputeIndirect(pass, indirectArgs.Handle, 0);
+            else
+                DispatchGPUCompute(pass, surfelGroups, 1, 1);
+            EndGPUComputePass(pass);
+        }
     }
 
     public void Dispose()
     {
-        _uniformBuffer.Dispose();
         SegmentSumBuffer.Dispose();
         OffsetsAndListBuffer.Dispose();
     }

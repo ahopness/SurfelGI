@@ -1,9 +1,8 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
-using Silk.NET.Core.Native;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.Scene;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
@@ -20,61 +19,124 @@ public struct GBufferUniforms
     public float Pad0;
 }
 
-public unsafe class GBufferPass : IDisposable
+public sealed unsafe class GBufferPass : IDisposable
 {
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
+    private readonly SdlGpuContext _ctx;
 
-    public GpuTexture NormalTexture { get; private set; }
-    public GpuTexture AlbedoTexture { get; private set; }
-    public GpuTexture DepthTexture { get; private set; }
+    public GpuTexture NormalTexture { get; }
+    public GpuTexture AlbedoTexture { get; }
+    public GpuTexture DepthTexture { get; }
     public GpuTexture WhiteFallbackTexture { get; }
 
-    private RenderPipeline* _pipelineCullBack;
-    private RenderPipeline* _pipelineDoubleSided;
+    private readonly IntPtr _pipelineCullBack;
+    private readonly IntPtr _pipelineDoubleSided;
 
-    private readonly List<GpuBuffer<GBufferUniforms>> _uniformPool = new();
+    public int Width => NormalTexture.Width;
+    public int Height => NormalTexture.Height;
 
-    public GBufferPass(WebGpuContext ctx, ShaderManager shaders)
+    public GBufferPass(SdlGpuContext ctx, ShaderManager shaders)
     {
         _ctx = ctx;
-        _shaders = shaders;
 
         NormalTexture = new GpuTexture(
             ctx, ctx.Width, ctx.Height,
-            TextureFormat.Rgba16Float,
-            TextureUsage.RenderAttachment | TextureUsage.TextureBinding,
-            filter: FilterMode.Nearest,
+            GPUTextureFormat.R16G16B16A16Float,
+            GPUTextureUsageFlags.ColorTarget | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest,
+            addressMode: GPUSamplerAddressMode.ClampToEdge,
             label: "GBuffer_Normal");
 
         AlbedoTexture = new GpuTexture(
             ctx, ctx.Width, ctx.Height,
-            TextureFormat.Rgba16Float,
-            TextureUsage.RenderAttachment | TextureUsage.TextureBinding,
-            filter: FilterMode.Nearest,
+            GPUTextureFormat.R16G16B16A16Float,
+            GPUTextureUsageFlags.ColorTarget | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest,
+            addressMode: GPUSamplerAddressMode.ClampToEdge,
             label: "GBuffer_Albedo");
 
         DepthTexture = new GpuTexture(
             ctx, ctx.Width, ctx.Height,
-            TextureFormat.Depth32Float,
-            TextureUsage.RenderAttachment | TextureUsage.TextureBinding,
-            filter: FilterMode.Nearest,
+            GPUTextureFormat.D32Float,
+            GPUTextureUsageFlags.DepthStencilTarget | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest,
+            addressMode: GPUSamplerAddressMode.ClampToEdge,
             label: "GBuffer_Depth");
 
         WhiteFallbackTexture = new GpuTexture(
             ctx, 1, 1,
-            TextureFormat.Rgba8UnormSrgb,
-            TextureUsage.TextureBinding | TextureUsage.CopyDst,
-            filter: FilterMode.Linear,
-            addressMode: AddressMode.Repeat,
+            GPUTextureFormat.R8G8B8A8UnormSRGB,
+            GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Linear,
+            addressMode: GPUSamplerAddressMode.Repeat,
             label: "WhiteFallback");
-        WhiteFallbackTexture.UploadLayer<byte>(new byte[] { 255, 255, 255, 255 }, 4);
+        WhiteFallbackTexture.UploadLayer<byte>([255, 255, 255, 255], 4);
 
-        CreatePipelines();
+        IntPtr vs = shaders.LoadGraphicsShader("gbuffer.vert", GPUShaderStage.Vertex);
+        IntPtr fs = shaders.LoadGraphicsShader("gbuffer.frag", GPUShaderStage.Fragment);
+        try
+        {
+            _pipelineCullBack = CreatePipelineVariant(vs, fs, GPUCullMode.Back);
+            _pipelineDoubleSided = CreatePipelineVariant(vs, fs, GPUCullMode.None);
+        }
+        finally
+        {
+            ReleaseGPUShader(_ctx.Device, vs);
+            ReleaseGPUShader(_ctx.Device, fs);
+        }
     }
 
-    public int Width => NormalTexture.Width;
-    public int Height => NormalTexture.Height;
+    private IntPtr CreatePipelineVariant(IntPtr vs, IntPtr fs, GPUCullMode cullMode)
+    {
+        var vb = new GPUVertexBufferDescription
+        {
+            Slot = 0,
+            Pitch = (uint)sizeof(MeshVertex),
+            InputRate = GPUVertexInputRate.Vertex
+        };
+        GPUVertexAttribute* attrs = stackalloc GPUVertexAttribute[3];
+        attrs[0] = new GPUVertexAttribute { Location = 0, BufferSlot = 0, Format = GPUVertexElementFormat.Float3, Offset = 0 };
+        attrs[1] = new GPUVertexAttribute { Location = 1, BufferSlot = 0, Format = GPUVertexElementFormat.Float3, Offset = 12 };
+        attrs[2] = new GPUVertexAttribute { Location = 2, BufferSlot = 0, Format = GPUVertexElementFormat.Float2, Offset = 24 };
+
+        GPUColorTargetDescription* targets = stackalloc GPUColorTargetDescription[2];
+        targets[0] = new GPUColorTargetDescription { Format = GPUTextureFormat.R16G16B16A16Float };
+        targets[1] = new GPUColorTargetDescription { Format = GPUTextureFormat.R16G16B16A16Float };
+
+        var info = new GPUGraphicsPipelineCreateInfo
+        {
+            VertexShader = vs,
+            FragmentShader = fs,
+            VertexInputState = new GPUVertexInputState
+            {
+                VertexBufferDescriptions = (IntPtr)(&vb),
+                NumVertexBuffers = 1,
+                VertexAttributes = (IntPtr)attrs,
+                NumVertexAttributes = 3
+            },
+            PrimitiveType = GPUPrimitiveType.TriangleList,
+            RasterizerState = new GPURasterizerState
+            {
+                FillMode = GPUFillMode.Fill,
+                CullMode = cullMode,
+                FrontFace = GPUFrontFace.CounterClockwise
+            },
+            MultisampleState = new GPUMultisampleState { SampleCount = GPUSampleCount.SampleCount1 },
+            DepthStencilState = new GPUDepthStencilState
+            {
+                EnableDepthTest = true,
+                EnableDepthWrite = true,
+                CompareOp = GPUCompareOp.LessOrEqual
+            },
+            TargetInfo = new GPUGraphicsPipelineTargetInfo
+            {
+                ColorTargetDescriptions = (IntPtr)targets,
+                NumColorTargets = 2,
+                HasDepthStencilTarget = true,
+                DepthStencilFormat = GPUTextureFormat.D32Float
+            }
+        };
+        return SdlGpuContext.Check(CreateGPUGraphicsPipeline(_ctx.Device, in info));
+    }
 
     public void Resize(int width, int height)
     {
@@ -83,156 +145,69 @@ public unsafe class GBufferPass : IDisposable
         DepthTexture.Resize(width, height);
     }
 
-    private void CreatePipelines()
+    public void PrepareMaterials(SceneGraph scene)
     {
-        ShaderModule* module = _shaders.GetOrCreateModule("gbuffer.wgsl");
-        _pipelineCullBack = CreatePipelineVariant(module, CullMode.Back, "GBuffer_CullBack");
-        _pipelineDoubleSided = CreatePipelineVariant(module, CullMode.None, "GBuffer_DoubleSided");
-    }
-
-    private RenderPipeline* CreatePipelineVariant(ShaderModule* module, CullMode cullMode, string label)
-    {
-        VertexAttribute* attrs = stackalloc VertexAttribute[3];
-        attrs[0] = new VertexAttribute { Format = VertexFormat.Float32x3, Offset = 0, ShaderLocation = 0 };
-        attrs[1] = new VertexAttribute { Format = VertexFormat.Float32x3, Offset = 12, ShaderLocation = 1 };
-        attrs[2] = new VertexAttribute { Format = VertexFormat.Float32x2, Offset = 24, ShaderLocation = 2 };
-
-        var vbLayout = new VertexBufferLayout
+        foreach (var inst in scene.Meshes)
         {
-            ArrayStride = (ulong)sizeof(MeshVertex),
-            StepMode = VertexStepMode.Vertex,
-            AttributeCount = 3,
-            Attributes = attrs
-        };
-
-        ColorTargetState* targets = stackalloc ColorTargetState[2];
-        targets[0] = new ColorTargetState { Format = TextureFormat.Rgba16Float, WriteMask = ColorWriteMask.All };
-        targets[1] = new ColorTargetState { Format = TextureFormat.Rgba16Float, WriteMask = ColorWriteMask.All };
-
-        byte* vsEntry = (byte*)SilkMarshal.StringToPtr("vs_main");
-        byte* fsEntry = (byte*)SilkMarshal.StringToPtr("fs_main");
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr(label);
-
-        try
-        {
-            var fragState = new FragmentState
+            foreach (var mat in inst.Materials)
             {
-                Module = module,
-                EntryPoint = fsEntry,
-                TargetCount = 2,
-                Targets = targets
-            };
+                if (mat.GpuDiffuseTexture != null || mat.DiffuseMap?.Rgba8Data == null)
+                    continue;
 
-            var depthStencil = new DepthStencilState
-            {
-                Format = TextureFormat.Depth32Float,
-                DepthWriteEnabled = true,
-                DepthCompare = CompareFunction.LessEqual
-            };
-
-            var desc = new RenderPipelineDescriptor
-            {
-                Label = labelPtr,
-                Vertex = new VertexState
+                var data = mat.DiffuseMap;
+                var tex = new GpuTexture(
+                    _ctx,
+                    data.Width,
+                    data.Height,
+                    GPUTextureFormat.R8G8B8A8UnormSRGB,
+                    GPUTextureUsageFlags.Sampler,
+                    filter: GPUFilter.Linear,
+                    addressMode: GPUSamplerAddressMode.Repeat,
+                    label: data.Name);
+                try
                 {
-                    Module = module,
-                    EntryPoint = vsEntry,
-                    BufferCount = 1,
-                    Buffers = &vbLayout
-                },
-                Primitive = new PrimitiveState
+                    tex.UploadLayer<byte>(data.Rgba8Data, 4);
+                    mat.GpuDiffuseTexture = tex;
+                }
+                catch
                 {
-                    Topology = PrimitiveTopology.TriangleList,
-                    FrontFace = FrontFace.Ccw,
-                    CullMode = cullMode
-                },
-                DepthStencil = &depthStencil,
-                Multisample = new MultisampleState
-                {
-                    Count = 1,
-                    Mask = ~0u
-                },
-                Fragment = &fragState
-            };
-
-            return _ctx.Wgpu.DeviceCreateRenderPipeline(_ctx.Device, &desc);
-        }
-        finally
-        {
-            SilkMarshal.Free((nint)vsEntry);
-            SilkMarshal.Free((nint)fsEntry);
-            SilkMarshal.Free((nint)labelPtr);
+                    tex.Dispose();
+                    throw;
+                }
+            }
         }
     }
 
-    private GpuBuffer<GBufferUniforms> GetUniformBuffer(int index)
+    public void Execute(IntPtr command, SceneGraph scene, Camera camera)
     {
-        while (_uniformPool.Count <= index)
-        {
-            _uniformPool.Add(new GpuBuffer<GBufferUniforms>(_ctx, 1, BufferUsage.Uniform, $"GBuf_UB_{_uniformPool.Count}"));
-        }
-        return _uniformPool[index];
-    }
+        PrepareMaterials(scene);
 
-    private GpuTexture EnsureMaterialTexture(MaterialData mat)
-    {
-        if (mat.DiffuseMap == null || mat.DiffuseMap.Rgba8Data == null)
-            return WhiteFallbackTexture;
-
-        if (mat.GpuDiffuseTexture == null)
+        GPUColorTargetInfo* colorTargets = stackalloc GPUColorTargetInfo[2];
+        colorTargets[0] = new GPUColorTargetInfo
         {
-            mat.GpuDiffuseTexture = new GpuTexture(
-                _ctx,
-                mat.DiffuseMap.Width,
-                mat.DiffuseMap.Height,
-                TextureFormat.Rgba8UnormSrgb,
-                TextureUsage.TextureBinding | TextureUsage.CopyDst,
-                filter: FilterMode.Linear,
-                addressMode: AddressMode.Repeat,
-                label: mat.DiffuseMap.Name);
-            mat.GpuDiffuseTexture.UploadLayer<byte>(mat.DiffuseMap.Rgba8Data, 4);
-        }
-        return mat.GpuDiffuseTexture;
-    }
-
-    public void Execute(CommandEncoder* encoder, SceneGraph scene, Camera camera)
-    {
-        RenderPassColorAttachment* colorAttachments = stackalloc RenderPassColorAttachment[2];
-        colorAttachments[0] = new RenderPassColorAttachment
-        {
-            View = NormalTexture.View,
-            LoadOp = LoadOp.Clear,
-            StoreOp = StoreOp.Store,
-            ClearValue = new Color(0.5, 0.5, 1.0, 1.0)
+            Texture = NormalTexture.Handle,
+            LoadOp = GPULoadOp.Clear,
+            StoreOp = GPUStoreOp.Store,
+            ClearColor = new FColor { R = 0.5f, G = 0.5f, B = 1.0f, A = 1.0f }
         };
-        colorAttachments[1] = new RenderPassColorAttachment
+        colorTargets[1] = new GPUColorTargetInfo
         {
-            View = AlbedoTexture.View,
-            LoadOp = LoadOp.Clear,
-            StoreOp = StoreOp.Store,
-            ClearValue = new Color(0.0, 0.0, 0.0, 1.0)
+            Texture = AlbedoTexture.Handle,
+            LoadOp = GPULoadOp.Clear,
+            StoreOp = GPUStoreOp.Store,
+            ClearColor = new FColor { R = 0f, G = 0f, B = 0f, A = 1.0f }
+        };
+        var depthTarget = new GPUDepthStencilTargetInfo
+        {
+            Texture = DepthTexture.Handle,
+            LoadOp = GPULoadOp.Clear,
+            StoreOp = GPUStoreOp.Store,
+            StencilLoadOp = GPULoadOp.DontCare,
+            StencilStoreOp = GPUStoreOp.DontCare,
+            ClearDepth = 1.0f
         };
 
-        var depthAttachment = new RenderPassDepthStencilAttachment
-        {
-            View = DepthTexture.View,
-            DepthLoadOp = LoadOp.Clear,
-            DepthStoreOp = StoreOp.Store,
-            DepthClearValue = 1.0f
-        };
-
-        var passDesc = new RenderPassDescriptor
-        {
-            ColorAttachmentCount = 2,
-            ColorAttachments = colorAttachments,
-            DepthStencilAttachment = &depthAttachment
-        };
-
-        RenderPassEncoder* pass = _ctx.Wgpu.CommandEncoderBeginRenderPass(encoder, &passDesc);
-
-        int drawIndex = 0;
-        var tempBindGroups = new List<IntPtr>();
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[3];
+        IntPtr pass = SdlGpuContext.Check(BeginGPURenderPass(command, (IntPtr)colorTargets, 2, in depthTarget));
 
         foreach (var inst in scene.Meshes)
         {
@@ -242,55 +217,43 @@ public unsafe class GBufferPass : IDisposable
             Matrix4x4.Invert(inst.WorldMatrix, out Matrix4x4 invWorld);
             Matrix4x4 normalMat = Matrix4x4.Transpose(invWorld);
 
-            _ctx.Wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, inst.GpuBuffers.VertexBuffer.Handle, 0, inst.GpuBuffers.VertexBuffer.SizeInBytes);
-            _ctx.Wgpu.RenderPassEncoderSetIndexBuffer(pass, inst.GpuBuffers.IndexBuffer.Handle, IndexFormat.Uint32, 0, inst.GpuBuffers.IndexBuffer.SizeInBytes);
+            GPUBufferBinding vb = new() { Buffer = inst.GpuBuffers.VertexBuffer.Handle };
+            GPUBufferBinding ib = new() { Buffer = inst.GpuBuffers.IndexBuffer.Handle };
+            BindGPUVertexBuffers(pass, 0, [vb], 1);
+            BindGPUIndexBuffer(pass, in ib, GPUIndexElementSize.IndexElementSize32Bit);
 
             foreach (var grp in inst.Mesh.Groups)
             {
                 if (grp.IndexCount <= 0) continue;
                 var mat = grp.MaterialIndex < inst.Materials.Count ? inst.Materials[grp.MaterialIndex] : new MaterialData();
-                var tex = EnsureMaterialTexture(mat);
+                var tex = mat.GpuDiffuseTexture ?? WhiteFallbackTexture;
 
-                var ub = GetUniformBuffer(drawIndex++);
                 var uData = new GBufferUniforms
                 {
                     ViewProj = camera.ViewProjectionMatrix,
                     Model = inst.WorldMatrix,
                     NormalMat = normalMat,
                     BaseColor = new Vector4(mat.BaseColorLinear, 1.0f),
-                    HasTexture = mat.DiffuseMap != null ? 1u : 0u,
+                    HasTexture = mat.GpuDiffuseTexture != null ? 1u : 0u,
                     Roughness = mat.Roughness,
                     Metalness = mat.Metalness
                 };
-                ub.UploadSingle(in uData);
 
-                RenderPipeline* pipe = mat.DoubleSided ? _pipelineDoubleSided : _pipelineCullBack;
-                _ctx.Wgpu.RenderPassEncoderSetPipeline(pass, pipe);
-
-                entries[0] = ub.AsBindGroupEntry(0);
-                entries[1] = tex.AsTextureEntry(1);
-                entries[2] = tex.AsSamplerEntry(2);
-                BindGroup* bg = _shaders.CreateBindGroup(pipe, 0, entries, "GBuf_DrawBG");
-                tempBindGroups.Add((IntPtr)bg);
-
-                _ctx.Wgpu.RenderPassEncoderSetBindGroup(pass, 0, bg, 0, null);
-                _ctx.Wgpu.RenderPassEncoderDrawIndexed(pass, (uint)grp.IndexCount, 1, (uint)grp.StartIndex, 0, 0);
+                BindGPUGraphicsPipeline(pass, mat.DoubleSided ? _pipelineDoubleSided : _pipelineCullBack);
+                ShaderManager.PushVertexUniform(command, in uData);
+                ShaderManager.PushFragmentUniform(command, in uData);
+                BindGPUFragmentSamplers(pass, 0, [tex.Binding], 1);
+                DrawGPUIndexedPrimitives(pass, (uint)grp.IndexCount, 1, (uint)grp.StartIndex, 0, 0);
             }
         }
 
-        _ctx.Wgpu.RenderPassEncoderEnd(pass);
-        _ctx.Wgpu.RenderPassEncoderRelease(pass);
-
-        foreach (IntPtr bg in tempBindGroups)
-            _ctx.Wgpu.BindGroupRelease((BindGroup*)bg);
+        EndGPURenderPass(pass);
     }
 
     public void Dispose()
     {
-        foreach (var ub in _uniformPool) ub.Dispose();
-        _uniformPool.Clear();
-        if (_pipelineCullBack != null) _ctx.Wgpu.RenderPipelineRelease(_pipelineCullBack);
-        if (_pipelineDoubleSided != null) _ctx.Wgpu.RenderPipelineRelease(_pipelineDoubleSided);
+        ReleaseGPUGraphicsPipeline(_ctx.Device, _pipelineCullBack);
+        ReleaseGPUGraphicsPipeline(_ctx.Device, _pipelineDoubleSided);
         WhiteFallbackTexture.Dispose();
         DepthTexture.Dispose();
         AlbedoTexture.Dispose();

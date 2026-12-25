@@ -1,5 +1,5 @@
 using System.Numerics;
-using Silk.NET.WebGPU;
+using SDL3;
 using SurfelGI.Core;
 using SurfelGI.Scene;
 
@@ -8,7 +8,7 @@ namespace SurfelGI.Bvh;
 public static class DiffuseArrayBaker
 {
     public static (GpuTexture DiffuseArrayTex, Dictionary<string, int> MaterialIdByUuid) BuildDiffuseArrayTexture(
-        WebGpuContext ctx,
+        SdlGpuContext ctx,
         SceneGraph scene,
         int layerSize = 1024)
     {
@@ -35,12 +35,12 @@ public static class DiffuseArrayBaker
             ctx,
             layerSize,
             layerSize,
-            TextureFormat.Rgba8UnormSrgb,
-            TextureUsage.TextureBinding | TextureUsage.CopyDst,
+            SDL.GPUTextureFormat.R8G8B8A8UnormSRGB,
+            SDL.GPUTextureUsageFlags.Sampler,
             depthOrArrayLayers: arrayLayerCount,
-            viewDimension: TextureViewDimension.Dimension2DArray,
-            filter: FilterMode.Linear,
-            addressMode: AddressMode.Repeat,
+            textureType: SDL.GPUTextureType.TextureType2DArray,
+            filter: SDL.GPUFilter.Linear,
+            addressMode: SDL.GPUSamplerAddressMode.Repeat,
             label: "DiffuseArrayTex");
 
         byte[] layerPixels = new byte[layerSize * layerSize * 4];
@@ -73,7 +73,6 @@ public static class DiffuseArrayBaker
 
                 Parallel.For(0, layerSize, y =>
                 {
-                    // Flip V to match flippedUv = vec2(uv.x, 1.0 - uv.y) in diffuseArray.ts
                     float v = 1.0f - (y + 0.5f) / layerSize;
                     int sy = Math.Clamp((int)(v * srcH), 0, srcH - 1);
 
@@ -96,7 +95,7 @@ public static class DiffuseArrayBaker
                 });
             }
 
-            arrayTex.UploadLayer<byte>(layerPixels, 4, layer);
+            arrayTex.UploadLayer<byte>(layerPixels, 4, (uint)layer);
         }
 
         return (arrayTex, materialIdByUuid);

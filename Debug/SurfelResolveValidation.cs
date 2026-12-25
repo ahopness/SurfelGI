@@ -1,24 +1,28 @@
 using System.Numerics;
-using Silk.NET.WebGPU;
 using SurfelGI.Core;
 using SurfelGI.GiPipeline;
+using static SDL3.SDL;
 
 namespace SurfelGI.Debug;
 
-// Exercise the production resolve shader with a crowded cell. Only one surfel
-// faces the receiver; permuting its slot must never make it disappear.
 public static unsafe class SurfelResolveValidation
 {
-    public static void Run(WebGpuContext ctx, ShaderManager shaders)
+    public static void Run(SdlGpuContext ctx, ShaderManager shaders)
     {
         const int count = 160;
         const int usefulSid = count - 1;
-        using var depth = new GpuTexture(ctx, 1, 1, TextureFormat.Depth32Float,
-            TextureUsage.RenderAttachment | TextureUsage.TextureBinding);
-        using var normal = new GpuTexture(ctx, 1, 1, TextureFormat.Rgba16Float,
-            TextureUsage.RenderAttachment | TextureUsage.TextureBinding);
-        using var output = new GpuTexture(ctx, 1, 1, TextureFormat.Rgba16Float,
-            TextureUsage.StorageBinding);
+        using var depth = new GpuTexture(ctx, 1, 1, GPUTextureFormat.D32Float,
+            GPUTextureUsageFlags.DepthStencilTarget | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest, addressMode: GPUSamplerAddressMode.ClampToEdge);
+        using var normal = new GpuTexture(ctx, 1, 1, GPUTextureFormat.R16G16B16A16Float,
+            GPUTextureUsageFlags.ColorTarget | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest, addressMode: GPUSamplerAddressMode.ClampToEdge);
+        using var output = new GpuTexture(ctx, 1, 1, GPUTextureFormat.R16G16B16A16Float,
+            GPUTextureUsageFlags.ComputeStorageWrite | GPUTextureUsageFlags.Sampler,
+            filter: GPUFilter.Nearest, addressMode: GPUSamplerAddressMode.ClampToEdge);
+
+        var roUsage = GPUBufferUsageFlags.ComputeStorageRead;
+        var rwUsage = GPUBufferUsageFlags.ComputeStorageRead | GPUBufferUsageFlags.ComputeStorageWrite;
 
         var surfels = new SurfelPacked[count];
         var history = new SurfelMoments[count * 2];
@@ -28,77 +32,76 @@ public static unsafe class SurfelResolveValidation
             history[i].Irradiance = history[i + count].Irradiance = new Vector4(0.25f, 0.5f, 1, 32);
         }
         surfels[usefulSid].Normal = Vector3.UnitZ;
-        using var surfelBuffer = new GpuBuffer<SurfelPacked>(ctx, surfels, BufferUsage.Storage);
-        using var moments = new GpuBuffer<SurfelMoments>(ctx, history, BufferUsage.Storage);
-        using var grid = new GpuBuffer<int>(ctx, Constants.OFFSETS_AND_LIST_START + count, BufferUsage.Storage);
-        using var touched = new GpuBuffer<int>(ctx, count, BufferUsage.Storage | BufferUsage.CopySrc);
+
+        using var surfelBuffer = new GpuBuffer<SurfelPacked>(ctx, surfels, roUsage);
+        using var moments = new GpuBuffer<SurfelMoments>(ctx, history, roUsage);
+        using var grid = new GpuBuffer<int>(ctx, Constants.OFFSETS_AND_LIST_START + count, roUsage);
+        using var touched = new GpuBuffer<int>(ctx, count, rwUsage);
         using var radialDepth = new GpuBuffer<Vector4>(ctx,
-            count * Constants.SURFEL_DEPTH_TEXELS * Constants.SURFEL_DEPTH_TEXELS, BufferUsage.Storage);
-        using var uniforms = new GpuBuffer<ResolveUniforms>(ctx, 1, BufferUsage.Uniform);
-        // Identity reconstruction maps the pixel to (0,0,0.5), in cascade zero.
+            count * Constants.SURFEL_DEPTH_TEXELS * Constants.SURFEL_DEPTH_TEXELS, roUsage);
+
         int half = Constants.SURFEL_CS / 2;
         int cell = half + half * Constants.SURFEL_CS + (half + 2) * Constants.SURFEL_CS * Constants.SURFEL_CS;
-        grid.Upload(new[] { 0, count }, (ulong)cell);
-        var pipeline = shaders.GetOrCreateComputePipeline("surfel_resolve.wgsl", "main");
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[]
-        {
-            uniforms.AsBindGroupEntry(0), depth.AsTextureEntry(1), normal.AsTextureEntry(2),
-            surfelBuffer.AsBindGroupEntry(3), moments.AsBindGroupEntry(4), grid.AsBindGroupEntry(5),
-            touched.AsBindGroupEntry(6), radialDepth.AsBindGroupEntry(7), output.AsTextureEntry(8)
-        };
-        var bg = shaders.CreateBindGroup(pipeline, 0, entries, "ResolveValidation");
-        try
-        {
-            foreach (int slot in new[] { 0, 31, 32, 63, 64, 127, 128, count - 1 })
-            foreach (uint bank in new[] { 0u, (uint)count })
-            {
-                int[] list = Enumerable.Range(0, count).ToArray();
-                (list[slot], list[usefulSid]) = (list[usefulSid], list[slot]);
-                grid.Upload(list, Constants.OFFSETS_AND_LIST_START);
-                touched.Upload(new int[count]);
-                uniforms.UploadSingle(new ResolveUniforms
-                {
-                    ProjInv = Matrix4x4.Identity, CamWorld = Matrix4x4.Identity,
-                    Width = 1, Height = 1, Frame = 64, ResolveOffset = bank
-                });
+        grid.Upload(new[] { 0, count }, (uint)cell);
 
-                var desc = new CommandEncoderDescriptor();
-                var encoder = ctx.Wgpu.DeviceCreateCommandEncoder(ctx.Device, in desc);
-                var color = new RenderPassColorAttachment
-                {
-                    View = normal.View, LoadOp = LoadOp.Clear, StoreOp = StoreOp.Store,
-                    ClearValue = new Color(0.5, 0.5, 1, 1)
-                };
-                var depthAttachment = new RenderPassDepthStencilAttachment
-                {
-                    View = depth.View, DepthLoadOp = LoadOp.Clear, DepthStoreOp = StoreOp.Store, DepthClearValue = 0.5f
-                };
-                var renderDesc = new RenderPassDescriptor
-                {
-                    ColorAttachmentCount = 1, ColorAttachments = &color, DepthStencilAttachment = &depthAttachment
-                };
-                var render = ctx.Wgpu.CommandEncoderBeginRenderPass(encoder, &renderDesc);
-                ctx.Wgpu.RenderPassEncoderEnd(render);
-                ctx.Wgpu.RenderPassEncoderRelease(render);
-                var computeDesc = new ComputePassDescriptor();
-                var compute = ctx.Wgpu.CommandEncoderBeginComputePass(encoder, &computeDesc);
-                ctx.Wgpu.ComputePassEncoderSetPipeline(compute, pipeline);
-                ctx.Wgpu.ComputePassEncoderSetBindGroup(compute, 0, bg, 0, null);
-                ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(compute, 1, 1, 1);
-                ctx.Wgpu.ComputePassEncoderEnd(compute);
-                ctx.Wgpu.ComputePassEncoderRelease(compute);
-                var cbDesc = new CommandBufferDescriptor();
-                var command = ctx.Wgpu.CommandEncoderFinish(encoder, in cbDesc);
-                ctx.Wgpu.QueueSubmit(ctx.Queue, 1, &command);
-                ctx.Wgpu.CommandBufferRelease(command);
-                ctx.Wgpu.CommandEncoderRelease(encoder);
-                var result = FrameCapture.ReadBuffer(ctx, touched);
-                if (ctx.LastError != null) throw new InvalidOperationException(ctx.LastError);
-                if (result[usefulSid] <= 0 || result.Take(usefulSid).Any(v => v != 0))
-                    throw new InvalidOperationException($"Resolve lost the only contributing surfel at cell slot {slot}, moments bank {bank}.");
-            }
+        IntPtr pipeline = shaders.GetOrCreateComputePipeline("surfel_resolve.comp");
+
+        foreach (int slot in new[] { 0, 31, 32, 63, 64, 127, 128, count - 1 })
+        foreach (uint bank in new[] { 0u, (uint)count })
+        {
+            int[] list = Enumerable.Range(0, count).ToArray();
+            (list[slot], list[usefulSid]) = (list[usefulSid], list[slot]);
+            grid.Upload(list, (uint)Constants.OFFSETS_AND_LIST_START);
+            touched.Upload(new int[count]);
+
+            var uData = new ResolveUniforms
+            {
+                ProjInv = Matrix4x4.Identity,
+                CamWorld = Matrix4x4.Identity,
+                Width = 1,
+                Height = 1,
+                Frame = 64,
+                ResolveOffset = bank
+            };
+
+            IntPtr cmd = SdlGpuContext.Check(AcquireGPUCommandBuffer(ctx.Device));
+
+            var colorTarget = new GPUColorTargetInfo
+            {
+                Texture = normal.Handle,
+                LoadOp = GPULoadOp.Clear,
+                StoreOp = GPUStoreOp.Store,
+                ClearColor = new FColor { R = 0.5f, G = 0.5f, B = 1f, A = 1f }
+            };
+            var depthTarget = new GPUDepthStencilTargetInfo
+            {
+                Texture = depth.Handle,
+                LoadOp = GPULoadOp.Clear,
+                StoreOp = GPUStoreOp.Store,
+                StencilLoadOp = GPULoadOp.DontCare,
+                StencilStoreOp = GPUStoreOp.DontCare,
+                ClearDepth = 0.5f
+            };
+            IntPtr renderPass = SdlGpuContext.Check(BeginGPURenderPass(cmd, (IntPtr)(&colorTarget), 1, in depthTarget));
+            EndGPURenderPass(renderPass);
+
+            GPUStorageTextureReadWriteBinding[] rwTex = [output.AsReadWriteBinding()];
+            GPUStorageBufferReadWriteBinding[] rwBuf = [touched.AsReadWriteBinding()];
+            IntPtr cPass = SdlGpuContext.Check(BeginGPUComputePass(cmd, rwTex, 1, rwBuf, 1));
+            BindGPUComputePipeline(cPass, pipeline);
+            BindGPUComputeSamplers(cPass, 0, [depth.Binding, normal.Binding], 2);
+            BindGPUComputeStorageBuffers(cPass, 0, [surfelBuffer.Handle, moments.Handle, grid.Handle, radialDepth.Handle], 4);
+            ShaderManager.PushComputeUniform(cmd, in uData);
+            DispatchGPUCompute(cPass, 1, 1, 1);
+            EndGPUComputePass(cPass);
+
+            SdlGpuContext.Check(SubmitGPUCommandBuffer(cmd));
+            ctx.WaitIdle();
+
+            var result = FrameCapture.ReadBuffer(ctx, touched);
+            if (result[usefulSid] <= 0 || result.Take(usefulSid).Any(v => v != 0))
+                throw new InvalidOperationException($"Resolve lost the only contributing surfel at cell slot {slot}, moments bank {bank}.");
         }
-        finally { ctx.Wgpu.BindGroupRelease(bg); }
         Console.WriteLine("[Resolve] GPU checks passed: crowded cell permutations across lookup limits, both moments banks.");
     }
 }

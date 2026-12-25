@@ -10,17 +10,30 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="SDL3-CS" Version="3.4.20" />
+    <PackageReference Include="SDL3-CS.Linux" Version="3.4.20" />
     <PackageReference Include="ImGui.NET" Version="1.91.6.1" />
     <PackageReference Include="SixLabors.ImageSharp" Version="4.1.3" />
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="Shaders\**\*.wgsl">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="runtimes\**\*">
+    <None Include="public\**\*" Condition="Exists('public')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+
+  <Target Name="CompileShaders" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true' AND '$(SkipShaderCompilation)' != 'true'">
+    <Exec Command="call &quot;$(MSBuildProjectDirectory)\Shaders\compile.bat&quot;" WorkingDirectory="$(MSBuildProjectDirectory)/Shaders" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+    <Exec Command="bash &quot;$(MSBuildProjectDirectory)/Shaders/compile.sh&quot;" WorkingDirectory="$(MSBuildProjectDirectory)/Shaders" Condition="!$([MSBuild]::IsOSPlatform('Windows'))" />
+
+    <ItemGroup>
+      <None Remove="Shaders/Compiled/**/*" />
+      <None Include="Shaders/Compiled/**/*" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="CleanShaders" AfterTargets="Clean">
+    <RemoveDir Directories="$(MSBuildProjectDirectory)/Shaders/Compiled" />
+  </Target>
 
 </Project>

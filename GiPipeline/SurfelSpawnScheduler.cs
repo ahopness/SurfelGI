@@ -1,55 +1,72 @@
-using Silk.NET.WebGPU;
+using System.Runtime.InteropServices;
 using SurfelGI.Core;
+using static SDL3.SDL;
 
 namespace SurfelGI.GiPipeline;
 
-public unsafe sealed class SurfelSpawnScheduler : IDisposable
+[StructLayout(LayoutKind.Sequential, Pack = 16)]
+public struct ScheduleUniforms
+{
+    public uint TileCount;
+    public uint Frame;
+    public uint Budget;
+    public uint Pad;
+}
+
+public sealed class SurfelSpawnScheduler : IDisposable
 {
     public const uint SpawnBudget = 1024;
-    private readonly WebGpuContext _ctx;
-    private readonly ShaderManager _shaders;
-    private readonly GpuBuffer<uint> _uniform;
-    private readonly ComputePipeline* _select;
-    private readonly ComputePipeline* _finalize;
+    private readonly IntPtr _selectPipeline;
+    private readonly IntPtr _finalizePipeline;
 
     public GpuBuffer<int> SelectedTileBuffer { get; }
 
-    public SurfelSpawnScheduler(WebGpuContext ctx, ShaderManager shaders)
+    public SurfelSpawnScheduler(SdlGpuContext ctx, ShaderManager shaders)
     {
-        _ctx = ctx; _shaders = shaders;
-        _uniform = new GpuBuffer<uint>(ctx, 4, BufferUsage.Uniform, "SpawnScheduleUniforms");
-        SelectedTileBuffer = new GpuBuffer<int>(ctx, (int)SpawnBudget,
-            BufferUsage.Storage | BufferUsage.CopySrc, "SelectedSpawnTiles");
-        _select = shaders.GetOrCreateComputePipeline("surfel_schedule.wgsl", "select_candidates");
-        _finalize = shaders.GetOrCreateComputePipeline("surfel_schedule.wgsl", "finalize_candidates");
+        var rwUsage = GPUBufferUsageFlags.ComputeStorageRead | GPUBufferUsageFlags.ComputeStorageWrite;
+        SelectedTileBuffer = new GpuBuffer<int>(ctx, (int)SpawnBudget, rwUsage, "SelectedSpawnTiles");
+        _selectPipeline = shaders.GetOrCreateComputePipeline("surfel_schedule_select.comp");
+        _finalizePipeline = shaders.GetOrCreateComputePipeline("surfel_schedule_finalize.comp");
     }
-    public void Run(CommandEncoder* encoder, GpuBuffer<int> tiles, int tileCount, uint frame)
+
+    public void Run(IntPtr command, GpuBuffer<int> tiles, int tileCount, uint frame)
     {
-        if (tileCount <= 0) return;
-        _uniform.Upload(new uint[] { (uint)tileCount, frame, SpawnBudget, 0 });
-        Span<BindGroupEntry> entries = stackalloc BindGroupEntry[]
+        if (tileCount <= 0)
+            return;
+
+        var uData = new ScheduleUniforms
         {
-            _uniform.AsBindGroupEntry(0),
-            tiles.AsBindGroupEntry(1),
-            SelectedTileBuffer.AsBindGroupEntry(2)
+            TileCount = (uint)tileCount,
+            Frame = frame,
+            Budget = SpawnBudget
         };
-        var desc = new ComputePassDescriptor();
-        var pass = _ctx.Wgpu.CommandEncoderBeginComputePass(encoder, &desc);
-        Dispatch(pass, _select, entries, (SpawnBudget+63)/64);
-        Dispatch(pass, _finalize, entries[..2], ((uint)tileCount+63)/64);
-        _ctx.Wgpu.ComputePassEncoderEnd(pass); _ctx.Wgpu.ComputePassEncoderRelease(pass);
+
+        // Pass 1: select_candidates (writes tileAlloc=2 and selectedTiles)
+        GPUStorageBufferReadWriteBinding[] rwSelect =
+        [
+            tiles.AsReadWriteBinding(),
+            SelectedTileBuffer.AsReadWriteBinding()
+        ];
+        IntPtr pass1 = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwSelect, (uint)rwSelect.Length));
+        BindGPUComputePipeline(pass1, _selectPipeline);
+        ShaderManager.PushComputeUniform(command, in uData);
+        DispatchGPUCompute(pass1, (SpawnBudget + 63) / 64, 1, 1);
+        EndGPUComputePass(pass1);
+
+        // Pass 2: finalize_candidates (separate pass guarantees tileAlloc visibility)
+        GPUStorageBufferReadWriteBinding[] rwFinalize =
+        [
+            tiles.AsReadWriteBinding()
+        ];
+        IntPtr pass2 = SdlGpuContext.Check(BeginGPUComputePass(command, null, 0, rwFinalize, (uint)rwFinalize.Length));
+        BindGPUComputePipeline(pass2, _finalizePipeline);
+        ShaderManager.PushComputeUniform(command, in uData);
+        DispatchGPUCompute(pass2, ((uint)tileCount + 63) / 64, 1, 1);
+        EndGPUComputePass(pass2);
     }
-    private void Dispatch(ComputePassEncoder* pass, ComputePipeline* pipeline, ReadOnlySpan<BindGroupEntry> entries, uint groups)
-    {
-        var bg = _shaders.CreateBindGroup(pipeline, 0, entries, "SpawnScheduleBG");
-        _ctx.Wgpu.ComputePassEncoderSetPipeline(pass, pipeline);
-        _ctx.Wgpu.ComputePassEncoderSetBindGroup(pass, 0, bg, 0, null);
-        _ctx.Wgpu.ComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
-        _ctx.Wgpu.BindGroupRelease(bg);
-    }
+
     public void Dispose()
     {
         SelectedTileBuffer.Dispose();
-        _uniform.Dispose();
     }
 }

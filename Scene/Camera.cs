@@ -1,5 +1,5 @@
 using System.Numerics;
-using Silk.NET.Input;
+using SDL3;
 
 namespace SurfelGI.Scene;
 
@@ -26,7 +26,6 @@ public class Camera
         Matrix4x4.Invert(ViewMatrix, out Matrix4x4 camWorld);
         CameraWorldMatrix = camWorld;
 
-        // WebGPU uses [0, 1] depth range
         ProjectionMatrix = CreatePerspectiveFieldOfViewZeroToOne(
             FovDegrees * (MathF.PI / 180f),
             MathF.Max(0.01f, Aspect),
@@ -84,37 +83,37 @@ public class OrbitControls
         _camera = camera;
     }
 
-    public void Attach(IInputContext input)
+    public void HandleEvent(in SDL.Event e)
     {
-        foreach (var mouse in input.Mice)
+        switch ((SDL.EventType)e.Type)
         {
-            mouse.MouseDown += OnMouseDown;
-            mouse.MouseUp += OnMouseUp;
-            mouse.MouseMove += OnMouseMove;
-            mouse.Scroll += OnScroll;
+            case SDL.EventType.WindowFocusLost:
+                _isRotating = _isPanning = false;
+                break;
+            case SDL.EventType.MouseButtonDown:
+                if (SuppressInput) break;
+                _lastMousePos = new Vector2(e.Button.X, e.Button.Y);
+                if (e.Button.Button == 1) _isRotating = true;
+                if (e.Button.Button is 2 or 3) _isPanning = true;
+                break;
+            case SDL.EventType.MouseButtonUp:
+                if (e.Button.Button == 1) _isRotating = false;
+                if (e.Button.Button is 2 or 3) _isPanning = false;
+                break;
+            case SDL.EventType.MouseMotion:
+                OnMouseMove(new Vector2(e.Motion.X, e.Motion.Y));
+                break;
+            case SDL.EventType.MouseWheel:
+                OnScroll(e.Wheel.Y);
+                break;
         }
     }
 
-    private void OnMouseDown(IMouse mouse, MouseButton button)
-    {
-        if (SuppressInput) return;
-        _lastMousePos = mouse.Position;
-        if (button == MouseButton.Left) _isRotating = true;
-        if (button == MouseButton.Right || button == MouseButton.Middle) _isPanning = true;
-    }
-
-    private void OnMouseUp(IMouse mouse, MouseButton button)
-    {
-        if (button == MouseButton.Left) _isRotating = false;
-        if (button == MouseButton.Right || button == MouseButton.Middle) _isPanning = false;
-    }
-
-    private void OnMouseMove(IMouse mouse, Vector2 pos)
+    private void OnMouseMove(Vector2 pos)
     {
         if (SuppressInput)
         {
-            _isRotating = false;
-            _isPanning = false;
+            _isRotating = _isPanning = false;
             return;
         }
 
@@ -155,14 +154,14 @@ public class OrbitControls
         }
     }
 
-    private void OnScroll(IMouse mouse, ScrollWheel wheel)
+    private void OnScroll(float scrollY)
     {
         if (SuppressInput) return;
         Vector3 offset = _camera.Position - _camera.Target;
         float dist = offset.Length();
-        float factor = MathF.Pow(0.9f, wheel.Y);
+        float factor = MathF.Pow(0.9f, scrollY);
         dist = Math.Clamp(dist * factor, 0.2f, 1000f);
-        _camera.Position = _camera.Target + Vector3.Normalize(offset) * dist;
+        _camera.Position = _camera.Target + (offset.LengthSquared() > 1e-8f ? Vector3.Normalize(offset) : Vector3.UnitZ) * dist;
     }
 
     public void Update()

@@ -1,12 +1,12 @@
 using System.Numerics;
-using Silk.NET.WebGPU;
+using SDL3;
 using SurfelGI.Core;
 
 namespace SurfelGI.GiPipeline;
 
-public class SurfelPool : IDisposable
+public sealed class SurfelPool : IDisposable
 {
-    private readonly WebGpuContext _ctx;
+    private readonly SdlGpuContext _ctx;
     public int Capacity { get; private set; }
     private int _frameParity;
 
@@ -20,7 +20,7 @@ public class SurfelPool : IDisposable
     public GpuBuffer<float> GuidingBuffer { get; private set; } = null!;
     public GpuBuffer<Vector4> SurfelDepthBuffer { get; private set; } = null!;
 
-    public SurfelPool(WebGpuContext ctx, int capacity = Constants.MAX_SURFELS)
+    public SurfelPool(SdlGpuContext ctx, int capacity = Constants.MAX_SURFELS)
     {
         _ctx = ctx;
         EnsureCapacity(capacity);
@@ -34,22 +34,24 @@ public class SurfelPool : IDisposable
         Dispose();
         Capacity = cap;
 
-        SurfelBuffer = new GpuBuffer<SurfelPacked>(_ctx, cap, BufferUsage.Storage | BufferUsage.CopySrc, "SurfelPacked");
-        AliveAtomicBuffer = new GpuBuffer<int>(_ctx, new[] { 0 }, BufferUsage.Storage, "AliveAtomic");
+        var rwUsage = SDL.GPUBufferUsageFlags.ComputeStorageRead | SDL.GPUBufferUsageFlags.ComputeStorageWrite;
+
+        SurfelBuffer = new GpuBuffer<SurfelPacked>(_ctx, cap, rwUsage, "SurfelPacked");
+        AliveAtomicBuffer = new GpuBuffer<int>(_ctx, new[] { 0 }, rwUsage, "AliveAtomic");
 
         int[] poolIdx = new int[cap];
         for (int i = 0; i < cap; i++) poolIdx[i] = i;
-        PoolBuffer = new GpuBuffer<int>(_ctx, poolIdx, BufferUsage.Storage, "PoolStack");
+        PoolBuffer = new GpuBuffer<int>(_ctx, poolIdx, rwUsage, "PoolStack");
 
-        PoolAllocAtomicBuffer = new GpuBuffer<int>(_ctx, new[] { 0 }, BufferUsage.Storage, "PoolAllocAtomic");
-        PoolMaxAtomicBuffer = new GpuBuffer<int>(_ctx, new[] { 0 }, BufferUsage.Storage, "PoolMaxAtomic");
+        PoolAllocAtomicBuffer = new GpuBuffer<int>(_ctx, new[] { 0 }, rwUsage, "PoolAllocAtomic");
+        PoolMaxAtomicBuffer = new GpuBuffer<int>(_ctx, new[] { 0 }, rwUsage, "PoolMaxAtomic");
 
-        MomentsBuffer = new GpuBuffer<SurfelMoments>(_ctx, cap * 2, BufferUsage.Storage, "SurfelMoments");
-        TouchedAtomicBuffer = new GpuBuffer<int>(_ctx, cap, BufferUsage.Storage, "TouchedAtomic");
-        GuidingBuffer = new GpuBuffer<float>(_ctx, cap * Constants.SLG_TOTAL_FLOATS, BufferUsage.Storage, "GuidingBuffer");
+        MomentsBuffer = new GpuBuffer<SurfelMoments>(_ctx, cap * 2, rwUsage, "SurfelMoments");
+        TouchedAtomicBuffer = new GpuBuffer<int>(_ctx, cap, rwUsage, "TouchedAtomic");
+        GuidingBuffer = new GpuBuffer<float>(_ctx, cap * Constants.SLG_TOTAL_FLOATS, rwUsage, "GuidingBuffer");
 
         int tileTexels = Constants.SURFEL_DEPTH_TEXELS * Constants.SURFEL_DEPTH_TEXELS;
-        SurfelDepthBuffer = new GpuBuffer<Vector4>(_ctx, cap * tileTexels, BufferUsage.Storage, "SurfelDepth");
+        SurfelDepthBuffer = new GpuBuffer<Vector4>(_ctx, cap * tileTexels, rwUsage, "SurfelDepth");
     }
 
     public void SwapMoments()

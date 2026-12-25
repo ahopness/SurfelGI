@@ -1,203 +1,201 @@
-using System.Text;
-using Silk.NET.Core.Native;
-using Silk.NET.WebGPU;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using static SDL3.SDL;
 
 namespace SurfelGI.Core;
 
-public unsafe class ShaderManager : IDisposable
+public sealed class GraphicsShaderReflection
 {
-    private readonly WebGpuContext _ctx;
-    private readonly string _shaderRootDir;
-    private readonly Dictionary<string, IntPtr> _modules = new();
+    [JsonPropertyName("samplers")]
+    public uint Samplers { get; set; }
+
+    [JsonPropertyName("storage_textures")]
+    public uint StorageTextures { get; set; }
+
+    [JsonPropertyName("storage_buffers")]
+    public uint StorageBuffers { get; set; }
+
+    [JsonPropertyName("uniform_buffers")]
+    public uint UniformBuffers { get; set; }
+}
+
+public sealed class ComputeShaderReflection
+{
+    [JsonPropertyName("samplers")]
+    public uint Samplers { get; set; }
+
+    [JsonPropertyName("readonly_storage_textures")]
+    public uint ReadonlyStorageTextures { get; set; }
+
+    [JsonPropertyName("readonly_storage_buffers")]
+    public uint ReadonlyStorageBuffers { get; set; }
+
+    [JsonPropertyName("readwrite_storage_textures")]
+    public uint ReadwriteStorageTextures { get; set; }
+
+    [JsonPropertyName("readwrite_storage_buffers")]
+    public uint ReadwriteStorageBuffers { get; set; }
+
+    [JsonPropertyName("uniform_buffers")]
+    public uint UniformBuffers { get; set; }
+
+    [JsonPropertyName("threadcount_x")]
+    public uint ThreadCountX { get; set; }
+
+    [JsonPropertyName("threadcount_y")]
+    public uint ThreadCountY { get; set; }
+
+    [JsonPropertyName("threadcount_z")]
+    public uint ThreadCountZ { get; set; }
+}
+
+public sealed unsafe class ShaderManager : IDisposable
+{
+    private readonly SdlGpuContext _ctx;
+    private readonly string _compiledDir;
     private readonly Dictionary<string, IntPtr> _computePipelines = new();
 
-    public ShaderManager(WebGpuContext ctx, string? shaderRootDir = null)
+    public string CompiledDir => _compiledDir;
+
+    public ShaderManager(SdlGpuContext ctx, string? compiledDir = null)
     {
         _ctx = ctx;
-        _shaderRootDir = shaderRootDir ?? FindShaderDirectory();
+        _compiledDir = compiledDir ?? FindCompiledShaderDirectory();
     }
 
-    private static string FindShaderDirectory()
+    public static string FindCompiledShaderDirectory()
     {
-        string baseDir = AppContext.BaseDirectory;
-        string candidate1 = Path.Combine(baseDir, "Shaders");
-        if (Directory.Exists(candidate1)) return candidate1;
+        string baseDir = Path.Combine(AppContext.BaseDirectory, "Shaders", "Compiled");
+        if (Directory.Exists(baseDir))
+            return baseDir;
 
         string? curr = Directory.GetCurrentDirectory();
         while (curr != null)
         {
-            string candidate = Path.Combine(curr, "Shaders");
-            if (Directory.Exists(candidate)) return candidate;
-            string candidateSrc = Path.Combine(curr, "src", "NativeGiya", "Shaders");
-            if (Directory.Exists(candidateSrc)) return candidateSrc;
-            string candidateNative = Path.Combine(curr, "nativegiya", "src", "NativeGiya", "Shaders");
-            if (Directory.Exists(candidateNative)) return candidateNative;
+            string candidate = Path.Combine(curr, "Shaders", "Compiled");
+            if (Directory.Exists(candidate))
+                return candidate;
             curr = Directory.GetParent(curr)?.FullName;
         }
-        return candidate1;
+        return baseDir;
     }
 
-    public string PreprocessWgsl(string relativePath, HashSet<string>? visited = null)
+    private (GPUShaderFormat Format, string Extension, string Entrypoint) SelectFormat()
     {
-        visited ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string fullPath = Path.GetFullPath(Path.Combine(_shaderRootDir, relativePath));
-        if (!visited.Add(fullPath))
-            return string.Empty;
+        GPUShaderFormat formats = GetGPUShaderFormats(_ctx.Device);
+        if ((formats & GPUShaderFormat.SPIRV) != 0)
+            return (GPUShaderFormat.SPIRV, "spv", "main");
+        if ((formats & GPUShaderFormat.DXIL) != 0)
+            return (GPUShaderFormat.DXIL, "dxil", "main");
+        if ((formats & GPUShaderFormat.MSL) != 0)
+            return (GPUShaderFormat.MSL, "msl", "main0");
+        throw new InvalidOperationException($"No supported SDL_GPU shader format available (flags={formats}).");
+    }
 
-        string[] lines = File.ReadAllLines(fullPath);
-        var sb = new StringBuilder();
-        string dir = Path.GetDirectoryName(fullPath)!;
+    public GraphicsShaderReflection LoadGraphicsReflection(string name)
+    {
+        string jsonPath = Path.Combine(_compiledDir, $"{name}.json");
+        string json = File.ReadAllText(jsonPath);
+        return JsonSerializer.Deserialize<GraphicsShaderReflection>(json)
+            ?? throw new InvalidOperationException($"Failed to parse graphics shader reflection: {jsonPath}");
+    }
 
-        foreach (string line in lines)
+    public ComputeShaderReflection LoadComputeReflection(string name)
+    {
+        string jsonPath = Path.Combine(_compiledDir, $"{name}.json");
+        string json = File.ReadAllText(jsonPath);
+        return JsonSerializer.Deserialize<ComputeShaderReflection>(json)
+            ?? throw new InvalidOperationException($"Failed to parse compute shader reflection: {jsonPath}");
+    }
+
+    public IntPtr LoadGraphicsShader(string name, GPUShaderStage stage)
+    {
+        var (format, extension, entrypoint) = SelectFormat();
+        byte[] code = File.ReadAllBytes(Path.Combine(_compiledDir, $"{name}.{extension}"));
+        GraphicsShaderReflection refl = LoadGraphicsReflection(name);
+
+        fixed (byte* codePtr = code)
         {
-            string trimmed = line.Trim();
-            if (trimmed.StartsWith("#include", StringComparison.Ordinal))
+            var info = new GPUShaderCreateInfo
             {
-                int firstQuote = trimmed.IndexOf('"');
-                int lastQuote = trimmed.LastIndexOf('"');
-                if (firstQuote >= 0 && lastQuote > firstQuote)
-                {
-                    string incFile = trimmed.Substring(firstQuote + 1, lastQuote - firstQuote - 1);
-                    string incFull = Path.GetFullPath(Path.Combine(dir, incFile));
-                    string relToRoot = Path.GetRelativePath(_shaderRootDir, incFull);
-                    sb.AppendLine(PreprocessWgsl(relToRoot, visited));
-                    continue;
-                }
-            }
-            sb.AppendLine(line);
+                Code = (IntPtr)codePtr,
+                CodeSize = (nuint)code.Length,
+                Entrypoint = entrypoint,
+                Format = format,
+                Stage = stage,
+                NumSamplers = refl.Samplers,
+                NumStorageTextures = refl.StorageTextures,
+                NumStorageBuffers = refl.StorageBuffers,
+                NumUniformBuffers = refl.UniformBuffers
+            };
+            return SdlGpuContext.Check(CreateGPUShader(_ctx.Device, in info));
         }
-        return sb.ToString();
     }
 
-    public ShaderModule* GetOrCreateModule(string relativePath)
+    public IntPtr GetOrCreateComputePipeline(string name)
     {
-        if (_modules.TryGetValue(relativePath, out IntPtr existing))
-            return (ShaderModule*)existing;
+        if (_computePipelines.TryGetValue(name, out IntPtr existing))
+            return existing;
 
-        string source = PreprocessWgsl(relativePath);
-        return CreateModuleFromSource(relativePath, source);
-    }
+        var (format, extension, entrypoint) = SelectFormat();
+        byte[] code = File.ReadAllBytes(Path.Combine(_compiledDir, $"{name}.{extension}"));
+        ComputeShaderReflection refl = LoadComputeReflection(name);
 
-    public ShaderModule* CreateModuleFromSource(string label, string wgslSource)
-    {
-        byte* codePtr = (byte*)SilkMarshal.StringToPtr(wgslSource);
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr(label);
+        IntPtr entryPtr = Marshal.StringToCoTaskMemUTF8(entrypoint);
         try
         {
-            var wgslChain = new ShaderModuleWGSLDescriptor
+            fixed (byte* codePtr = code)
             {
-                Chain = new ChainedStruct
+                var info = new GPUComputePipelineCreateInfo
                 {
-                    SType = SType.ShaderSourceWGSL
-                },
-                Code = codePtr
-            };
-            var desc = new ShaderModuleDescriptor
-            {
-                Label = labelPtr,
-                NextInChain = (ChainedStruct*)&wgslChain
-            };
-            ShaderModule* mod = _ctx.Wgpu.DeviceCreateShaderModule(_ctx.Device, &desc);
-            _modules[label] = (IntPtr)mod;
-            return mod;
-        }
-        finally
-        {
-            SilkMarshal.Free((nint)codePtr);
-            SilkMarshal.Free((nint)labelPtr);
-        }
-    }
-
-    public ComputePipeline* GetOrCreateComputePipeline(string relativePath, string entryPoint = "main")
-    {
-        string key = $"{relativePath}::{entryPoint}";
-        if (_computePipelines.TryGetValue(key, out IntPtr existing))
-            return (ComputePipeline*)existing;
-
-        ShaderModule* module = GetOrCreateModule(relativePath);
-        byte* entryPtr = (byte*)SilkMarshal.StringToPtr(entryPoint);
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr(key);
-        try
-        {
-            var desc = new ComputePipelineDescriptor
-            {
-                Label = labelPtr,
-                Layout = null, // Auto layout
-                Compute = new ProgrammableStageDescriptor
-                {
-                    Module = module,
-                    EntryPoint = entryPtr
-                }
-            };
-            ComputePipeline* pipeline = _ctx.Wgpu.DeviceCreateComputePipeline(_ctx.Device, &desc);
-            _computePipelines[key] = (IntPtr)pipeline;
-            return pipeline;
-        }
-        finally
-        {
-            SilkMarshal.Free((nint)entryPtr);
-            SilkMarshal.Free((nint)labelPtr);
-        }
-    }
-
-    public BindGroup* CreateBindGroup(ComputePipeline* pipeline, uint groupIndex, ReadOnlySpan<BindGroupEntry> entries, string label = "")
-    {
-        BindGroupLayout* layout = _ctx.Wgpu.ComputePipelineGetBindGroupLayout(pipeline, groupIndex);
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr(label);
-        try
-        {
-            fixed (BindGroupEntry* entriesPtr = entries)
-            {
-                var desc = new BindGroupDescriptor
-                {
-                    Label = labelPtr,
-                    Layout = layout,
-                    EntryCount = (nuint)entries.Length,
-                    Entries = entriesPtr
+                    Code = (IntPtr)codePtr,
+                    CodeSize = (nuint)code.Length,
+                    Entrypoint = entryPtr,
+                    Format = format,
+                    NumSamplers = refl.Samplers,
+                    NumReadonlyStorageTextures = refl.ReadonlyStorageTextures,
+                    NumReadonlyStorageBuffers = refl.ReadonlyStorageBuffers,
+                    NumReadwriteStorageTextures = refl.ReadwriteStorageTextures,
+                    NumReadwriteStorageBuffers = refl.ReadwriteStorageBuffers,
+                    NumUniformBuffers = refl.UniformBuffers,
+                    ThreadcountX = refl.ThreadCountX,
+                    ThreadcountY = refl.ThreadCountY,
+                    ThreadcountZ = refl.ThreadCountZ
                 };
-                return _ctx.Wgpu.DeviceCreateBindGroup(_ctx.Device, &desc);
+                IntPtr pipeline = SdlGpuContext.Check(CreateGPUComputePipeline(_ctx.Device, in info));
+                _computePipelines[name] = pipeline;
+                return pipeline;
             }
         }
         finally
         {
-            SilkMarshal.Free((nint)labelPtr);
-            _ctx.Wgpu.BindGroupLayoutRelease(layout);
+            Marshal.FreeCoTaskMem(entryPtr);
         }
     }
 
-    public BindGroup* CreateBindGroup(RenderPipeline* pipeline, uint groupIndex, ReadOnlySpan<BindGroupEntry> entries, string label = "")
+    public static void PushVertexUniform<T>(IntPtr command, in T value, uint slot = 0) where T : unmanaged
     {
-        BindGroupLayout* layout = _ctx.Wgpu.RenderPipelineGetBindGroupLayout(pipeline, groupIndex);
-        byte* labelPtr = (byte*)SilkMarshal.StringToPtr(label);
-        try
-        {
-            fixed (BindGroupEntry* entriesPtr = entries)
-            {
-                var desc = new BindGroupDescriptor
-                {
-                    Label = labelPtr,
-                    Layout = layout,
-                    EntryCount = (nuint)entries.Length,
-                    Entries = entriesPtr
-                };
-                return _ctx.Wgpu.DeviceCreateBindGroup(_ctx.Device, &desc);
-            }
-        }
-        finally
-        {
-            SilkMarshal.Free((nint)labelPtr);
-            _ctx.Wgpu.BindGroupLayoutRelease(layout);
-        }
+        fixed (T* ptr = &value)
+            PushGPUVertexUniformData(command, slot, (IntPtr)ptr, (uint)sizeof(T));
+    }
+
+    public static void PushFragmentUniform<T>(IntPtr command, in T value, uint slot = 0) where T : unmanaged
+    {
+        fixed (T* ptr = &value)
+            PushGPUFragmentUniformData(command, slot, (IntPtr)ptr, (uint)sizeof(T));
+    }
+
+    public static void PushComputeUniform<T>(IntPtr command, in T value, uint slot = 0) where T : unmanaged
+    {
+        fixed (T* ptr = &value)
+            PushGPUComputeUniformData(command, slot, (IntPtr)ptr, (uint)sizeof(T));
     }
 
     public void Dispose()
     {
         foreach (var kv in _computePipelines)
-            _ctx.Wgpu.ComputePipelineRelease((ComputePipeline*)kv.Value);
+            ReleaseGPUComputePipeline(_ctx.Device, kv.Value);
         _computePipelines.Clear();
-
-        foreach (var kv in _modules)
-            _ctx.Wgpu.ShaderModuleRelease((ShaderModule*)kv.Value);
-        _modules.Clear();
     }
 }
